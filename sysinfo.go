@@ -53,7 +53,8 @@ func newSysCollector() *sysCollector {
 	return c
 }
 
-func utsStr(b []int8) string {
+// utsStr converts a NUL-terminated utsname field ([]int8 or []uint8 by arch).
+func utsStr[T int8 | uint8](b []T) string {
 	s := make([]byte, 0, len(b))
 	for _, v := range b {
 		if v == 0 {
