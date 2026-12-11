@@ -29,19 +29,19 @@ TTY=/dev/tty
 have_tty() { [ -r "$TTY" ] && { : <"$TTY"; } 2>/dev/null; }
 
 ask() { # ask VAR "Question" default
-  local __v="$1" q="$2" def="${3:-}" ans=""
+  local __v="$1" q="$2" def="${3:-}" __ans=""
   if [ "${PIMON_YES:-}" = 1 ] || ! have_tty; then printf -v "$__v" '%s' "$def"; return; fi
   if [ -n "$def" ]; then printf '%s?%s %s %s[%s]%s ' "$B" "$N" "$q" "$D" "$def" "$N" >"$TTY"
   else printf '%s?%s %s ' "$B" "$N" "$q" >"$TTY"; fi
-  IFS= read -r ans <"$TTY" || true
-  printf -v "$__v" '%s' "${ans:-$def}"
+  IFS= read -r __ans <"$TTY" || true
+  printf -v "$__v" "%s" "${__ans:-$def}"
 }
 
 confirm() { # confirm "Question" Y|N
-  local ans
-  ask ans "$1 $([ "${2:-Y}" = Y ] && echo '(Y/n)' || echo '(y/N)')" ""
-  ans="${ans:-${2:-Y}}"
-  [[ "$ans" =~ ^[Yy] ]]
+  local reply
+  ask reply "$1 $([ "${2:-Y}" = Y ] && echo '(Y/n)' || echo '(y/N)')" ""
+  reply="${reply:-${2:-Y}}"
+  [[ "$reply" =~ ^[Yy] ]]
 }
 
 ask_secret() { # ask_secret VAR "Question"
@@ -74,7 +74,8 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
 current_port() {
-  sed -n 's/.*-listen [^ ]*:\([0-9]\+\).*/\1/p' "$UNIT" 2>/dev/null | head -n1
+  [ -f "$UNIT" ] || return 0
+  sed -n 's/.*-listen [^ ]*:\([0-9]\+\).*/\1/p' "$UNIT" 2>/dev/null | head -n1 || true
 }
 
 port_busy() { # port_busy PORT -> true if something other than pimon listens
@@ -198,7 +199,7 @@ print_urls() {
   done
   if command -v tailscale >/dev/null && ip="$(tailscale ip -4 2>/dev/null | head -n1)" && [ -n "$ip" ]; then
     say "  Tailscale  ${C}http://$ip:$port${N}   ${D}(login required)${N}"
-    local dns; dns="$(tailscale status --json 2>/dev/null | sed -n 's/.*"DNSName": *"\([^"]*\)\.".*/\1/p' | head -n1)"
+    local dns; dns="$(tailscale status --json 2>/dev/null | sed -n 's/.*"DNSName": *"\([^"]*\)\.".*/\1/p' | head -n1 || true)"
     [ -n "$dns" ] && say "             ${C}http://$dns:$port${N}"
   fi
   say ""
@@ -216,7 +217,7 @@ do_install() {
   done
 
   local olduser=""
-  [ -f "$STATE/config.json" ] && olduser="$(sed -n 's/.*"admin_user": *"\([^"]*\)".*/\1/p' "$STATE/config.json")"
+  [ -f "$STATE/config.json" ] && olduser="$(sed -n 's/.*"admin_user": *"\([^"]*\)".*/\1/p' "$STATE/config.json" || true)"
   if [ -n "$olduser" ] && [ -z "${PIMON_PASS:-}" ]; then
     say "Login for Tailscale access is currently ${B}$olduser${N}."
     confirm "Keep it?" Y && setlogin=0
