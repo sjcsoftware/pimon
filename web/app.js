@@ -1,0 +1,773 @@
+'use strict';
+/* PiMon front-end. No framework: each page renders its skeleton once and then
+   patches only the cells whose content changed when stream data arrives. */
+
+// ---------- helpers ----------
+const $ = (s, el = document) => el.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const ic = (id, cls = 'i') => `<svg class="${cls}"><use href="#${id}"/></svg>`;
+const logo = (id, color) => `<svg class="logo"${color ? ` style="color:${color}"` : ''}><use href="#l-${id}"/></svg>`;
+const LOGO = {
+  docker: () => logo('docker', '#2496ed'),
+  systemd: () => logo('systemd'),
+  tailscale: () => logo('tailscale'),
+  pi: () => logo('raspberrypi', '#c51a4a'),
+};
+
+function fmtBytes(b, d) {
+  if (b == null || isNaN(b)) return '—';
+  const u = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+  let i = 0;
+  while (Math.abs(b) >= 1024 && i < u.length - 1) { b /= 1024; i++; }
+  return b.toFixed(d ?? (i === 0 || b >= 100 ? 0 : 1)) + ' ' + u[i];
+}
+const fmtRate = b => fmtBytes(b) + '/s';
+const pct = (a, b) => (b > 0 ? (a / b) * 100 : 0);
+const fmtPct = v => (v == null ? '—' : (v < 10 && v > 0 ? v.toFixed(1) : Math.round(v)) + '%');
+const nu = s => { const i = s.lastIndexOf(' '); return i < 0 ? esc(s) : `${esc(s.slice(0, i))}<small>${esc(s.slice(i + 1))}</small>`; };
+function fmtDur(s) {
+  s = Math.max(0, Math.floor(s));
+  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
+  if (d) return `${d}d ${h}h`;
+  if (h) return `${h}h ${m}m`;
+  if (m) return `${m}m`;
+  return `${s}s`;
+}
+const fmtAgo = t => (t ? fmtDur(Date.now() / 1000 - t) + ' ago' : '—');
+const fmtTemp = t => (t == null ? '—' : t.toFixed(1) + ' °C');
+const tempCls = t => (t == null ? '' : t >= 80 ? 'bad' : t >= 70 ? 'warn' : '');
+const barCls = p => (p >= 90 ? 'bad' : p >= 75 ? 'warn' : '');
+const unitName = u => u.replace(/\.service$/, '');
+
+// Update helpers: only touch the DOM when content actually changes.
+function setText(el, v) { if (el && el._v !== v) { el._v = v; el.textContent = v; } }
+function setHTML(el, v) { if (el && el._v !== v) { el._v = v; el.innerHTML = v; } }
+function setBar(el, p) { if (!el) return; const w = Math.max(0, Math.min(100, p)).toFixed(1) + '%'; if (el.style.width !== w) el.style.width = w; const c = barCls(p); if (el.className !== c) el.className = c; }
+
+// Keyed list reconciliation. cells(item) -> [[html, className], ...]
+function keyed(parent, items, key, cells, tag = 'tr', rowCls) {
+  const map = parent._map || (parent._map = new Map());
+  const seen = new Set();
+  let prev = null;
+  for (const it of items) {
+    const k = key(it);
+    seen.add(k);
+    let el = map.get(k);
+    if (!el) { el = document.createElement(tag); el.dataset.k = k; map.set(k, el); }
+    if (rowCls) { const c = rowCls(it); if (el.className !== c) el.className = c; }
+    const cs = cells(it), sub = tag === 'tr' ? 'td' : 'div';
+    cs.forEach(([html, cls], i) => {
+      let c = el.children[i];
+      if (!c) c = el.appendChild(document.createElement(sub));
+      if (cls != null && c.className !== cls) c.className = cls;
+      if (c._v !== html) { c._v = html; c.innerHTML = html; }
+    });
+    const next = prev ? prev.nextSibling : parent.firstChild;
+    if (next !== el) parent.insertBefore(el, next);
+    prev = el;
+  }
+  for (const [k, el] of map) if (!seen.has(k)) { el.remove(); map.delete(k); }
+}
+
+async function api(method, url, body) {
+  const r = await fetch(url, { method, headers: { 'Content-Type': 'application/json', 'X-PiMon': '1' }, body: body && JSON.stringify(body) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) { const e = new Error(j.error || r.statusText); e.status = r.status; throw e; }
+  return j;
+}
+
+function toast(msg, bad) {
+  const el = document.createElement('div');
+  el.className = 'toast' + (bad ? ' bad' : '');
+  el.innerHTML = `<span class="dot ${bad ? 'bad' : 'ok'}"></span><span>${esc(msg)}</span>`;
+  $('#toasts').appendChild(el);
+  setTimeout(() => el.remove(), bad ? 6000 : 3000);
+}
+
+// ---------- state ----------
+const WIN = 180000; // chart window: 3 minutes
+const HMAX = 400;
+const S = {
+  me: null,
+  theme: { bg: '#0e0f11', accent: '#4c8dff' },
+  data: {},
+  hist: { t: [], cpu: [], mem: [], rx: [], tx: [], rd: [], wr: [], temp: [] },
+};
+const HK = ['t', 'cpu', 'mem', 'rx', 'tx', 'rd', 'wr', 'temp'];
+
+function pushHist(s) {
+  const H = S.hist, n = H.t.length;
+  if (n && H.t[n - 1] >= s.t) return;
+  let rd = 0, wr = 0;
+  for (const d of s.disks || []) { rd += d.read; wr += d.write; }
+  const row = [s.t, s.cpu.usage, pct(s.mem.used, s.mem.total), s.net.rx, s.net.tx, rd, wr, s.cpu.temp ?? 0];
+  HK.forEach((k, i) => H[k].push(row[i]));
+  let drop = 0;
+  while (drop < H.t.length - 2 && (H.t[drop] < s.t - WIN - 5000 || H.t.length - drop > HMAX)) drop++;
+  if (drop) HK.forEach(k => H[k].splice(0, drop));
+}
+
+// ---------- colors / charts ----------
+function hexRGB(h) { const n = parseInt(h.slice(1), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; }
+function lum(h) { const c = hexRGB(h).map(v => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }); return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]; }
+function rgba(h, a) { const [r, g, b] = hexRGB(h); return `rgba(${r},${g},${b},${a})`; }
+function chartColors() {
+  const light = lum(S.theme.bg) > 0.4, fg = light ? '#17191d' : '#e7e8ea';
+  return { a: S.theme.accent, b: fg, grid: rgba(fg, 0.07) };
+}
+
+const charts = new Set();
+class Spark {
+  // series: [{k: 'cpu', c: 'a'|'b'}], opts: {max: number | null, floor}
+  constructor(canvas, series, opts = {}) {
+    this.cv = canvas; this.series = series; this.o = opts;
+    charts.add(this);
+  }
+  draw() {
+    const cv = this.cv;
+    if (!cv.isConnected) { charts.delete(this); return; }
+    const dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight;
+    if (!w || !h) return;
+    if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) { cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr); }
+    const ctx = cv.getContext('2d'), col = chartColors();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    let max = this.o.max;
+    if (max == null) {
+      max = this.o.floor || 1;
+      for (const s of this.series) for (const v of S.hist[s.k]) if (v > max) max = v;
+      max *= 1.15;
+    }
+    ctx.strokeStyle = col.grid; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(0, h - 0.5); ctx.lineTo(w, h - 0.5); ctx.stroke();
+    const T = S.hist.t, tl = T[T.length - 1], pad = 2;
+    const xAt = i => w - ((tl - T[i]) / WIN) * w;
+    for (let si = this.series.length - 1; si >= 0; si--) {
+      const s = this.series[si], vals = S.hist[s.k], n = vals.length;
+      if (n < 2) continue;
+      const color = col[s.c || 'a'];
+      let i0 = 0;
+      while (i0 < n - 2 && xAt(i0 + 1) < 0) i0++;
+      const x0 = xAt(i0);
+      const y = v => h - pad - (Math.min(v, max) / max) * (h - pad * 2);
+      ctx.beginPath();
+      for (let i = i0; i < n; i++) { const x = xAt(i); i > i0 ? ctx.lineTo(x, y(vals[i])) : ctx.moveTo(x, y(vals[i])); }
+      ctx.lineWidth = 1.5; ctx.strokeStyle = s.c === 'b' ? rgba(color, 0.55) : color; ctx.lineJoin = 'round';
+      ctx.stroke();
+      ctx.lineTo(w, h); ctx.lineTo(x0, h); ctx.closePath();
+      ctx.fillStyle = rgba(color, s.c === 'b' ? 0.05 : 0.12);
+      ctx.fill();
+    }
+  }
+}
+let drawQueued = false;
+function drawCharts() {
+  if (drawQueued) return;
+  drawQueued = true;
+  requestAnimationFrame(() => { drawQueued = false; for (const c of charts) c.draw(); });
+}
+window.addEventListener('resize', drawCharts);
+
+// ---------- stream ----------
+let es = null, esKey = '', page = null, retry = null;
+function connect(topics) {
+  const key = topics.join(',');
+  if (es && key === esKey && es.readyState !== 2) return;
+  if (es) es.close();
+  es = null; esKey = key;
+  clearTimeout(retry);
+  if (!topics.length || document.hidden) return;
+  es = new EventSource('/api/stream?t=' + key);
+  es.addEventListener('history', e => {
+    const rows = JSON.parse(e.data) || [];
+    HK.forEach((k, i) => { S.hist[k] = rows.map(r => r[i]).slice(-HMAX); });
+    if (S.data.system) pushHist(S.data.system);
+    drawCharts();
+  });
+  for (const t of topics) {
+    es.addEventListener(t, e => {
+      const d = JSON.parse(e.data);
+      if (d && d.error && Object.keys(d).length === 1) { page?.error?.(t, d.error); return; }
+      S.data[t] = d;
+      if (t === 'system') { pushHist(d); drawCharts(); updateNavHost(d); }
+      page?.update?.(t, d);
+    });
+  }
+  es.onerror = async () => {
+    if (es && es.readyState === 2) {
+      const me = await api('GET', '/api/me').catch(() => null);
+      if (me && me.authRequired && !me.authed) { S.me = me; route(); return; }
+      retry = setTimeout(() => { esKey = ''; connect(topics); }, 3000);
+    }
+  };
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { if (es) { es.close(); es = null; } }
+  else if (page) connect(page.topics || []);
+});
+
+// ---------- shell ----------
+const NAV = [
+  ['/', 'Overview', ic('i-grid', 'i nav-ic')],
+  ['/system', 'System', ic('i-cpu', 'i nav-ic')],
+  ['/docker', 'Docker', `<svg class="logo nav-ic"><use href="#l-docker"/></svg>`],
+  ['/systemd', 'Systemd', `<svg class="logo nav-ic"><use href="#l-systemd"/></svg>`],
+  ['/tailscale', 'Tailscale', `<svg class="logo nav-ic"><use href="#l-tailscale"/></svg>`],
+];
+function shell() {
+  const root = $('#root');
+  root.innerHTML = `<div class="app">
+    <nav class="nav">
+      <a class="brand" href="/">${logo('raspberrypi')}<span>PiMon</span></a>
+      ${NAV.map(([p, n, i]) => `<a href="${p}" data-nav="${p}">${i}<span>${n}</span></a>`).join('')}
+      <div class="grow"></div>
+      <a href="/settings" data-nav="/settings">${ic('i-gear', 'i nav-ic')}<span>Settings</span></a>
+      <div class="nav-host" id="navhost"></div>
+    </nav>
+    <main class="main" id="view"></main>
+  </div>${S.me?.mock ? '<div class="mockflag">MOCK DATA</div>' : ''}`;
+}
+function updateNavHost(s) {
+  setHTML($('#navhost'), `<b>${esc(s.host.hostname)}</b>up ${fmtDur(s.host.uptime)}<br>${fmtTemp(s.cpu.temp)} · ${fmtPct(s.cpu.usage)} CPU`);
+}
+
+document.addEventListener('click', e => {
+  const a = e.target.closest('a[href^="/"]');
+  if (!a || e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0) return;
+  e.preventDefault();
+  if (a.getAttribute('href') !== location.pathname) history.pushState(null, '', a.getAttribute('href'));
+  route();
+});
+window.addEventListener('popstate', route);
+
+const PAGES = {};
+function route() {
+  if (S.me && S.me.authRequired && !S.me.authed) { if (es) es.close(); es = null; esKey = ''; page = null; return loginPage(); }
+  if (!$('#view')) shell();
+  const path = location.pathname.replace(/\/+$/, '') || '/';
+  const P = PAGES[path] || PAGES['/'];
+  document.querySelectorAll('[data-nav]').forEach(a => a.classList.toggle('on', a.dataset.nav === (PAGES[path] ? path : '/')));
+  charts.clear();
+  page?.leave?.();
+  const view = $('#view');
+  view.innerHTML = '';
+  page = P(view) || {};
+  for (const t of page.topics || []) if (S.data[t]) page.update?.(t, S.data[t]);
+  drawCharts();
+  connect(page.topics || []);
+  window.scrollTo(0, 0);
+}
+
+// ---------- state presentation ----------
+function ctrState(c) {
+  switch (c.state) {
+    case 'running': return c.health === 'unhealthy' ? ['warn', 'Unhealthy'] : ['ok', 'Running'];
+    case 'paused': return ['warn', 'Paused'];
+    case 'restarting': return ['warn', 'Restarting'];
+    case 'dead': return ['bad', 'Dead'];
+    case 'created': return ['', 'Created'];
+    default: return ['', 'Stopped'];
+  }
+}
+function unitState(u) {
+  if (u.active === 'failed') return ['bad', 'Failed'];
+  if (u.active === 'active') return u.sub === 'running' ? ['ok', 'Running'] : ['ok', 'Active · ' + u.sub];
+  if (u.active === 'activating' || u.active === 'deactivating' || u.active === 'reloading') return ['warn', u.active[0].toUpperCase() + u.active.slice(1)];
+  return ['', 'Stopped'];
+}
+const isUp = u => u.active === 'active' || u.active === 'activating' || u.active === 'reloading';
+const badge = ([cls, txt]) => `<span class="badge ${cls}"><span class="dot ${cls}"></span>${esc(txt)}</span>`;
+const osLogo = os => {
+  const o = (os || '').toLowerCase();
+  const id = o === 'macos' || o === 'ios' || o === 'darwin' || o === 'tvos' ? 'apple' : o === 'android' ? 'android' : o === 'windows' ? 'windows' : 'linux';
+  return `<span class="os"><svg><use href="#l-${id}"/></svg></span>`;
+};
+const osName = os => ({ linux: 'Linux', macos: 'macOS', ios: 'iOS', windows: 'Windows', android: 'Android', freebsd: 'FreeBSD', tvos: 'tvOS' }[(os || '').toLowerCase()] || os || '—');
+function sortCtr(a, b) { return (b.state === 'running') - (a.state === 'running') || a.name.localeCompare(b.name); }
+function sortPeers(a, b) { return b.self - a.self || b.online - a.online || a.name.localeCompare(b.name); }
+
+// ---------- overview ----------
+const ROWS = 5;
+const more = n => (n > ROWS ? `<span class="r">+${n - ROWS} more</span>` : '');
+PAGES['/'] = view => {
+  view.innerHTML = `
+  <div class="head">
+    <div class="hero"><div class="pi">${logo('raspberrypi')}</div>
+      <div><h1 id="o-host">—</h1><div class="sub" id="o-hostsub">&nbsp;</div></div></div>
+    <div class="chips"><span class="chip">Uptime <b id="o-up">—</b></span><span class="chip">Load <b id="o-load">—</b></span></div>
+  </div>
+  <div class="grid">
+    <a class="card link" href="/system">
+      <div class="card-h">${ic('i-cpu')}<h2>System</h2><div class="right"><span id="o-model"></span>${ic('i-chev', 'i chev')}</div></div>
+      <div class="ov-sys">
+        <div class="stat"><div class="label">CPU</div><div class="v" id="o-cpu">—</div><div class="s" id="o-cpus">&nbsp;</div><canvas class="spark" id="o-cpuc"></canvas></div>
+        <div class="stat"><div class="label">Memory</div><div class="v" id="o-mem">—</div><div class="s" id="o-mems">&nbsp;</div><canvas class="spark" id="o-memc"></canvas></div>
+        <div class="stat"><div class="label">Network</div><div class="v" id="o-net">—</div><div class="s" id="o-nets">&nbsp;</div><canvas class="spark" id="o-netc"></canvas></div>
+        <div class="stat"><div class="label">Disk</div><div class="v" id="o-disk">—</div><div class="s" id="o-disks">&nbsp;</div><canvas class="spark" id="o-diskc"></canvas></div>
+      </div>
+      <div class="ov-foot" id="o-foot"></div>
+    </a>
+    <div class="grid g3">
+      <a class="card link" href="/docker">
+        <div class="card-h">${LOGO.docker()}<h2>Docker</h2><div class="right"><span id="o-dsum"></span>${ic('i-chev', 'i chev')}</div></div>
+        <div class="rows" id="o-dock"></div>
+        <div class="ov-foot" id="o-dfoot"></div>
+      </a>
+      <a class="card link" href="/systemd">
+        <div class="card-h">${LOGO.systemd()}<h2>Systemd</h2><div class="right"><span id="o-ssum"></span>${ic('i-chev', 'i chev')}</div></div>
+        <div class="rows" id="o-sysd"></div>
+        <div class="ov-foot" id="o-sfoot"></div>
+      </a>
+      <a class="card link" href="/tailscale">
+        <div class="card-h">${LOGO.tailscale()}<h2>Tailscale</h2><div class="right"><span id="o-tsum"></span>${ic('i-chev', 'i chev')}</div></div>
+        <div class="rows" id="o-ts"></div>
+        <div class="ov-foot" id="o-tfoot"></div>
+      </a>
+    </div>
+  </div>`;
+  new Spark($('#o-cpuc'), [{ k: 'cpu' }], { max: 100 });
+  new Spark($('#o-memc'), [{ k: 'mem' }], { max: 100 });
+  new Spark($('#o-netc'), [{ k: 'rx' }, { k: 'tx', c: 'b' }], { floor: 64 * 1024 });
+  new Spark($('#o-diskc'), [{ k: 'rd' }, { k: 'wr', c: 'b' }], { floor: 256 * 1024 });
+  return {
+    topics: ['system', 'docker', 'systemd', 'tailscale'],
+    update(t, d) {
+      if (t === 'system') {
+        setText($('#o-host'), d.host.hostname);
+        setText($('#o-hostsub'), `${d.host.model} · ${d.host.os} · ${d.host.kernel}`);
+        setText($('#o-up'), fmtDur(d.host.uptime));
+        setText($('#o-load'), d.host.load.map(v => v.toFixed(2)).join('  '));
+        setText($('#o-model'), d.cpu.model);
+        setHTML($('#o-cpu'), nu(fmtPct(d.cpu.usage).replace('%', ' %')));
+        setText($('#o-cpus'), `${(d.cpu.freq / 1000).toFixed(1)} GHz · ${fmtTemp(d.cpu.temp)}`);
+        setHTML($('#o-mem'), nu(fmtPct(pct(d.mem.used, d.mem.total)).replace('%', ' %')));
+        setText($('#o-mems'), `${fmtBytes(d.mem.used)} of ${fmtBytes(d.mem.total)}`);
+        setHTML($('#o-net'), nu(fmtRate(d.net.rx)));
+        setText($('#o-nets'), `↑ ${fmtRate(d.net.tx)}`);
+        const root = d.fs.find(f => f.mount === '/') || d.fs[0];
+        if (root) {
+          setHTML($('#o-disk'), nu(fmtPct(pct(root.used, root.total)).replace('%', ' %')));
+          setText($('#o-disks'), `${fmtBytes(root.used)} of ${fmtBytes(root.total)}`);
+        }
+        const disk = d.disks[0];
+        const parts = [
+          `CPU temp <b>${fmtTemp(d.cpu.temp)}</b>`,
+          d.cpu.fan != null ? `Fan <b>${Math.round(d.cpu.fan)} RPM</b>` : '',
+          `Swap <b>${fmtBytes(d.mem.swapUsed)}</b> / ${fmtBytes(d.mem.swapTotal)}`,
+          disk && disk.temp != null ? `Disk temp <b>${fmtTemp(disk.temp)}</b>` : '',
+          disk ? `Disk I/O <b>${fmtRate(disk.read)}</b> r · <b>${fmtRate(disk.write)}</b> w` : '',
+        ].filter(Boolean);
+        setHTML($('#o-foot'), parts.map(p => `<span>${p}</span>`).join(''));
+      } else if (t === 'docker') {
+        const cs = (d.containers || []).slice().sort(sortCtr);
+        const run = cs.filter(c => c.state === 'running').length;
+        setText($('#o-dsum'), d.available ? `${run} / ${cs.length} running` : 'unavailable');
+        const list = $('#o-dock');
+        if (!cs.length) { setHTML(list, `<div class="empty">${d.available ? 'No containers' : esc(d.error || 'Docker unavailable')}</div>`); list._map = null; return; }
+        if (list.firstChild?.className === 'empty') list.innerHTML = '';
+        const live = cs.filter(c => c.state === 'running');
+        setHTML($('#o-dfoot'), `<span>CPU <b>${fmtPct(live.reduce((a, c) => a + c.cpu, 0))}</b></span><span>Memory <b>${fmtBytes(live.reduce((a, c) => a + c.mem, 0))}</b></span>${more(cs.length)}`);
+        keyed(list, cs.slice(0, ROWS), c => c.id, c => {
+          const [cls] = ctrState(c);
+          return [[`<span class="dot ${cls}"></span>`, ''], [esc(c.name), 'name'],
+            [c.state === 'running' ? `<span>${fmtPct(c.cpu)}</span><span>${fmtBytes(c.mem)}</span>` : `<span>${esc(ctrState(c)[1])}</span>`, 'meta']];
+        }, 'div', () => 'row');
+      } else if (t === 'systemd') {
+        const us = d.user || [];
+        const sysRun = (d.system || []).filter(u => u.active === 'active' && u.sub === 'running').length;
+        const sysFail = (d.system || []).filter(u => u.active === 'failed').length;
+        setText($('#o-ssum'), `${us.filter(isUp).length} / ${us.length} running`);
+        keyed($('#o-sysd'), us.slice(0, ROWS), u => u.scope + u.unit, u => {
+          const st = unitState(u);
+          return [[`<span class="dot ${st[0]}"></span>`, ''], [esc(unitName(u.unit)) + (u.self ? ' <span class="tag">PiMon</span>' : ''), 'name'],
+            [`<span>${esc(st[1])}</span>${u.mem != null ? `<span>${fmtBytes(u.mem)}</span>` : ''}`, 'meta']];
+        }, 'div', () => 'row');
+        setHTML($('#o-sfoot'), `<span>System <b>${sysRun}</b> running${sysFail ? ` · <b style="color:var(--bad)">${sysFail}</b> failed` : ''}</span>${more(us.length)}`);
+      } else if (t === 'tailscale') {
+        const ps = (d.peers || []).slice().sort(sortPeers);
+        setText($('#o-tsum'), d.available ? `${ps.filter(p => p.online).length} / ${ps.length} online` : 'unavailable');
+        const on = ps.filter(p => p.online && !p.self);
+        setHTML($('#o-tfoot'), `<span>Direct <b>${on.filter(p => p.direct).length}</b></span><span>Relayed <b>${on.filter(p => !p.direct && p.relay).length}</b></span>${more(ps.length)}`);
+        keyed($('#o-ts'), ps.slice(0, ROWS), p => p.name, p => [
+          [`<span class="dot ${p.online ? 'ok' : ''}"></span>`, ''],
+          [esc(p.name) + (p.self ? ' <span class="tag">this</span>' : ''), 'name'],
+          [`<span class="mono">${esc(p.ips[0] || '')}</span>`, 'meta']], 'div', () => 'row');
+      }
+    },
+  };
+};
+
+// ---------- system ----------
+PAGES['/system'] = view => {
+  const L = (a, b) => `<div class="right legend"><span><i style="background:var(--accent)"></i>${a}</span><span><i style="background:var(--muted)"></i>${b}</span></div>`;
+  view.innerHTML = `
+  <div class="head"><div><h1>${ic('i-cpu')}System</h1><div class="sub" id="s-sub">&nbsp;</div></div>
+    <div class="chips"><span class="chip">Uptime <b id="s-up">—</b></span><span class="chip">Load <b id="s-load">—</b></span></div></div>
+  <div class="grid g2">
+    <div class="card span2">
+      <div class="card-h"><h2>CPU</h2><span class="muted" id="s-cpumodel" style="font-size:12.5px"></span>${L('Usage', 'Temperature')}</div>
+      <div class="stats">
+        <div class="stat"><div class="label">Usage</div><div class="v" id="s-cpu">—</div><div class="s" id="s-cpus">&nbsp;</div></div>
+        <div class="stat"><div class="label">Temperature</div><div class="v" id="s-temp">—</div><div class="s" id="s-temps">&nbsp;</div></div>
+        <div class="stat"><div class="label">Clock</div><div class="v" id="s-freq">—</div><div class="s" id="s-freqmax">&nbsp;</div></div>
+        <div class="stat"><div class="label">Fan</div><div class="v" id="s-fan">—</div><div class="s">pwm-fan</div></div>
+      </div>
+      <div class="chart tall"><canvas id="s-cpuc"></canvas></div>
+      <div class="cores" id="s-cores"></div>
+    </div>
+    <div class="card">
+      <div class="card-h"><h2>Memory</h2><div class="right" id="s-memtot"></div></div>
+      <div class="split">
+        <div class="stat"><div class="label">Used</div><div class="v" id="s-mem">—</div><div class="s" id="s-mems">&nbsp;</div></div>
+        <dl class="kv"><dt>Available</dt><dd id="s-mavail">—</dd><dt>Cache</dt><dd id="s-mcache">—</dd><dt>Swap</dt><dd id="s-swap">—</dd></dl>
+      </div>
+      <div class="split" style="margin-top:var(--in)">
+        <div><div class="label" style="margin-bottom:6px">RAM</div><div class="bar"><i id="s-membar"></i></div></div>
+        <div><div class="label" style="margin-bottom:6px">Swap</div><div class="bar"><i id="s-swapbar"></i></div></div>
+      </div>
+      <div class="chart"><canvas id="s-memc"></canvas></div>
+    </div>
+    <div class="card">
+      <div class="card-h"><h2>Network</h2>${L('Download', 'Upload')}</div>
+      <div class="split">
+        <div class="stat"><div class="label">Download</div><div class="v" id="s-rx">—</div></div>
+        <div class="stat"><div class="label">Upload</div><div class="v" id="s-tx">—</div></div>
+      </div>
+      <div class="chart"><canvas id="s-netc"></canvas></div>
+      <table class="t dense" style="margin-top:var(--in)"><thead><tr><th>Interface</th><th class="num">Down</th><th class="num">Up</th><th class="num hide-sm">Total ↓ / ↑</th></tr></thead><tbody id="s-ifs"></tbody></table>
+    </div>
+    <div class="card span2">
+      <div class="card-h"><h2>Storage</h2>${L('Read', 'Write')}</div>
+      <div class="cols">
+        <div id="s-fs"></div>
+        <div>
+          <table class="t"><thead><tr><th>Disk</th><th class="num">Temp</th><th class="num">Read</th><th class="num">Write</th></tr></thead><tbody id="s-disks"></tbody></table>
+          <div class="chart"><canvas id="s-ioc"></canvas></div>
+        </div>
+      </div>
+    </div>
+    <div class="card span2 hidden" id="s-gpu">
+      <div class="card-h"><h2>GPU</h2><div class="right" id="s-gpuname"></div></div>
+      <div class="stats">
+        <div class="stat"><div class="label">Usage</div><div class="v" id="s-gu">—</div></div>
+        <div class="stat"><div class="label">Temperature</div><div class="v" id="s-gt">—</div></div>
+        <div class="stat"><div class="label">Power</div><div class="v" id="s-gp">—</div></div>
+        <div class="stat"><div class="label">VRAM</div><div class="v" id="s-gv">—</div><div class="s" id="s-gvs"></div></div>
+      </div>
+    </div>
+  </div>`;
+  new Spark($('#s-cpuc'), [{ k: 'cpu' }, { k: 'temp', c: 'b' }], { max: 100 });
+  new Spark($('#s-memc'), [{ k: 'mem' }], { max: 100 });
+  new Spark($('#s-netc'), [{ k: 'rx' }, { k: 'tx', c: 'b' }], { floor: 64 * 1024 });
+  new Spark($('#s-ioc'), [{ k: 'rd' }, { k: 'wr', c: 'b' }], { floor: 256 * 1024 });
+  return {
+    topics: ['system'],
+    update(t, d) {
+      const H = d.host, c = d.cpu, m = d.mem;
+      setText($('#s-sub'), `${H.model} · ${H.os} · ${H.kernel} · ${H.arch}`);
+      setText($('#s-up'), fmtDur(H.uptime));
+      setText($('#s-load'), H.load.map(v => v.toFixed(2)).join('  '));
+      setText($('#s-cpumodel'), `${c.model.replace(/ × \d+$/, '')} · ${c.cores.length} cores`);
+      setHTML($('#s-cpu'), nu(fmtPct(c.usage).replace('%', ' %')));
+      setText($('#s-cpus'), `load ${H.load[0].toFixed(2)}`);
+      setHTML($('#s-temp'), `<span style="color:${tempCls(c.temp) ? `var(--${tempCls(c.temp)})` : 'inherit'}">${nu(fmtTemp(c.temp))}</span>`);
+      setText($('#s-temps'), d.disks[0]?.temp != null ? `disk ${fmtTemp(d.disks[0].temp)}` : 'thermal zone');
+      setHTML($('#s-freq'), nu((c.freq / 1000).toFixed(2) + ' GHz'));
+      setText($('#s-freqmax'), `max ${(c.freqMax / 1000).toFixed(1)} GHz`);
+      setHTML($('#s-fan'), c.fan != null ? nu(Math.round(c.fan) + ' RPM') : '—');
+      const cores = $('#s-cores');
+      if (cores.children.length !== c.cores.length) cores.innerHTML = c.cores.map((_, i) => `<div class="core"><div class="l"><span>Core ${i}</span><b></b></div><div class="bar thin"><i></i></div></div>`).join('');
+      c.cores.forEach((v, i) => { const el = cores.children[i]; setText(el.querySelector('b'), fmtPct(v)); setBar(el.querySelector('i'), v); });
+
+      const mp = pct(m.used, m.total);
+      setText($('#s-memtot'), fmtBytes(m.total) + ' total');
+      setHTML($('#s-mem'), nu(fmtPct(mp).replace('%', ' %')));
+      setText($('#s-mems'), `${fmtBytes(m.used)} of ${fmtBytes(m.total)}`);
+      setText($('#s-mavail'), fmtBytes(m.available)); setText($('#s-mcache'), fmtBytes(m.cached));
+      setBar($('#s-membar'), mp);
+      setText($('#s-swap'), m.swapTotal ? `${fmtBytes(m.swapUsed)} / ${fmtBytes(m.swapTotal)}` : 'none');
+      setBar($('#s-swapbar'), pct(m.swapUsed, m.swapTotal));
+
+      setHTML($('#s-rx'), nu(fmtRate(d.net.rx))); setHTML($('#s-tx'), nu(fmtRate(d.net.tx)));
+      keyed($('#s-ifs'), d.net.ifaces, i => i.name, i => [
+        [`<span class="mono">${esc(i.name)}</span>`, ''], [fmtRate(i.rx), 'num'], [fmtRate(i.tx), 'num'],
+        [`<span class="muted">${fmtBytes(i.rxTotal)} / ${fmtBytes(i.txTotal)}</span>`, 'num hide-sm']]);
+
+      const fsEl = $('#s-fs');
+      setHTML(fsEl, d.fs.map(f => { const p = pct(f.used, f.total); return `<div class="fsrow"><div class="l"><span><span class="mono">${esc(f.mount)}</span> <span class="faint">${esc(f.dev)} · ${esc(f.type)}</span></span><span class="muted">${fmtBytes(f.used)} / ${fmtBytes(f.total)} · <b style="color:var(--fg);font-weight:600">${fmtPct(p)}</b></span></div><div class="bar"><i class="${barCls(p)}" style="width:${p.toFixed(1)}%"></i></div></div>`; }).join(''));
+      keyed($('#s-disks'), d.disks, x => x.name, x => [
+        [`<div class="nm"><div><b class="mono">${esc(x.name)}</b><span class="sub">${esc(x.model)}${x.size ? ' · ' + fmtBytes(x.size, 0) : ''}</span></div></div>`, ''],
+        [fmtTemp(x.temp), 'num'], [fmtRate(x.read), 'num'], [fmtRate(x.write), 'num']]);
+
+
+      const g = d.gpu, gc = $('#s-gpu');
+      gc.classList.toggle('hidden', !g);
+      if (g) {
+        setText($('#s-gpuname'), g.name);
+        setHTML($('#s-gu'), g.usage != null ? nu(fmtPct(g.usage).replace('%', ' %')) : '—');
+        setHTML($('#s-gt'), nu(fmtTemp(g.temp)));
+        setHTML($('#s-gp'), g.power != null ? nu(g.power.toFixed(1) + ' W') : '—');
+        setHTML($('#s-gv'), g.vramUsed != null ? nu(fmtBytes(g.vramUsed)) : '—');
+        setText($('#s-gvs'), g.vramTotal ? `of ${fmtBytes(g.vramTotal)}` : '');
+      }
+    },
+  };
+};
+
+// ---------- action buttons ----------
+function actBtn(act, label, extra = '') {
+  const icon = { start: 'i-play', stop: 'i-stop', restart: 'i-restart' }[act];
+  const cls = { start: 'go', stop: 'danger', restart: '' }[act];
+  return `<button class="btn ${cls}${label ? '' : ' icon'}" data-act="${act}" ${extra} title="${act[0].toUpperCase() + act.slice(1)}">${ic(icon)}${label ? `<span>${label}</span>` : ''}</button>`;
+}
+// Stop needs a second click within 3s. Returns true when the action should run.
+function confirmStop(btn) {
+  if (btn.dataset.act !== 'stop' || btn.classList.contains('confirm')) return true;
+  btn.classList.add('confirm');
+  btn._prev = btn.innerHTML;
+  btn.innerHTML = `${ic('i-stop')}<span>Stop?</span>`;
+  btn.classList.remove('icon');
+  setTimeout(() => { if (btn.isConnected && btn.classList.contains('confirm')) { btn.classList.remove('confirm'); btn.innerHTML = btn._prev; if (!btn.querySelector('span')) btn.classList.add('icon'); } }, 3000);
+  return false;
+}
+async function runAction(btn, url, body, what) {
+  if (!confirmStop(btn)) return;
+  btn.classList.remove('confirm');
+  btn.classList.add('busy');
+  btn.innerHTML = ic('i-restart') + (btn.classList.contains('icon') ? '' : '<span>Working…</span>');
+  try {
+    await api('POST', url, body);
+    toast(`${what}: ${body.action} ok`);
+  } catch (e) {
+    toast(`${what}: ${e.message}`, true);
+    btn.classList.remove('busy');
+    if (btn._prev) btn.innerHTML = btn._prev;
+    // force the cell to re-render on next update
+    const td = btn.closest('td'); if (td) td._v = null;
+  }
+}
+
+// ---------- docker ----------
+PAGES['/docker'] = view => {
+  let filter = 'all', q = '';
+  view.innerHTML = `
+  <div class="head"><div><h1>${LOGO.docker()}Docker</h1><div class="sub" id="d-sub">&nbsp;</div></div>
+    <div class="toolbar">
+      <div class="seg" id="d-seg"><button data-f="all" class="on">All</button><button data-f="running">Running</button><button data-f="stopped">Stopped</button></div>
+      <label class="search">${ic('i-search')}<input id="d-q" placeholder="Filter containers" autocomplete="off"></label>
+    </div></div>
+  <div class="card tscroll"><table class="t">
+    <thead><tr><th>Container</th><th class="hide-sm">State</th><th class="hide-sm">Ports</th><th class="num hide-sm">CPU</th><th class="num">Memory</th><th class="num hide-sm">Net ↓ / ↑</th><th></th></tr></thead>
+    <tbody id="d-rows"></tbody></table><div class="empty hidden" id="d-empty"></div></div>`;
+  const render = () => {
+    const d = S.data.docker;
+    if (!d) return;
+    const all = (d.containers || []).slice().sort(sortCtr);
+    const run = all.filter(c => c.state === 'running').length;
+    setText($('#d-sub'), d.available ? `Engine ${d.version} · ${run} running · ${all.length - run} stopped` : 'Docker is not available');
+    const cs = all.filter(c => (filter === 'all' || (filter === 'running') === (c.state === 'running')) && (!q || (c.name + ' ' + c.image).toLowerCase().includes(q)));
+    const empty = $('#d-empty');
+    empty.classList.toggle('hidden', cs.length > 0);
+    setText(empty, d.available ? 'No containers match' : d.error || 'Docker unavailable');
+    keyed($('#d-rows'), cs, c => c.id, c => {
+      const st = ctrState(c), up = c.state === 'running';
+      return [
+        [`<div class="nm"><span class="dot ${st[0]}"></span><div style="min-width:0"><b>${esc(c.name)}</b><span class="sub mono">${esc(c.image)}</span></div></div>`, ''],
+        [`${badge(st)}<div class="muted" style="font-size:12px;margin-top:3px">${esc(c.status)}</div>`, 'hide-sm'],
+        [(c.ports || []).map(p => `<span class="port">${esc(p)}</span>`).join('') || '<span class="faint">—</span>', 'hide-sm'],
+        [up ? fmtPct(c.cpu) : '<span class="faint">—</span>', 'num hide-sm'],
+        [up ? fmtBytes(c.mem) : '<span class="faint">—</span>', 'num'],
+        [up ? `${fmtRate(c.netRx)}<br><span class="muted">${fmtRate(c.netTx)}</span>` : '<span class="faint">—</span>', 'num hide-sm'],
+        [`<div class="act" data-id="${esc(c.id)}" data-name="${esc(c.name)}">${up ? actBtn('restart') + actBtn('stop') : actBtn('start', 'Start')}</div>`, ''],
+      ];
+    });
+  };
+  $('#d-seg').onclick = e => { const b = e.target.closest('button'); if (!b) return; filter = b.dataset.f; [...$('#d-seg').children].forEach(x => x.classList.toggle('on', x === b)); render(); };
+  $('#d-q').oninput = e => { q = e.target.value.trim().toLowerCase(); render(); };
+  $('#d-rows').onclick = e => {
+    const b = e.target.closest('button[data-act]'); if (!b) return;
+    const a = b.closest('.act');
+    runAction(b, '/api/docker/action', { id: a.dataset.id, action: b.dataset.act }, a.dataset.name);
+  };
+  return { topics: ['docker'], update: render };
+};
+
+// ---------- systemd ----------
+PAGES['/systemd'] = view => {
+  let filter = 'running', q = '';
+  view.innerHTML = `
+  <div class="head"><div><h1>${LOGO.systemd()}Systemd</h1><div class="sub" id="u-sub">&nbsp;</div></div></div>
+  <div class="grid">
+    <div class="card tscroll">
+      <div class="card-h"><h2>User services</h2><div class="right">created by you · controllable</div></div>
+      <table class="t"><thead><tr><th>Service</th><th class="hide-sm">State</th><th class="hide-sm">Boot</th><th class="num">Memory</th><th class="num hide-sm">CPU</th><th class="num hide-sm">Uptime</th><th></th></tr></thead>
+      <tbody id="u-rows"></tbody></table><div class="empty hidden" id="u-empty">No user-created services found</div>
+    </div>
+    <div class="card tscroll">
+      <div class="card-h"><h2>System services</h2>
+        <div class="right">
+          <div class="seg" id="u-seg"><button data-f="running" class="on">Running</button><button data-f="failed">Failed</button><button data-f="all">All</button></div>
+          <label class="search">${ic('i-search')}<input id="u-q" placeholder="Filter" autocomplete="off"></label>
+        </div></div>
+      <table class="t dense"><thead><tr><th>Service</th><th class="hide-sm">Description</th><th>State</th><th class="num">${ic('i-lock')}</th></tr></thead>
+      <tbody id="u-sys"></tbody></table><div class="empty hidden" id="u-sempty">Nothing here</div>
+    </div>
+  </div>`;
+  const render = () => {
+    const d = S.data.systemd;
+    if (!d) return;
+    const us = d.user || [], ss = d.system || [];
+    setText($('#u-sub'), `${us.length} user services · ${ss.length} system services · ${ss.filter(u => u.active === 'failed').length} failed`);
+    $('#u-empty').classList.toggle('hidden', us.length > 0);
+    keyed($('#u-rows'), us, u => u.scope + ':' + u.unit, u => {
+      const st = unitState(u), up = isUp(u);
+      const acts = u.self ? '<span class="faint" style="font-size:12px">this app</span>' : up ? actBtn('restart') + actBtn('stop') : actBtn('start', 'Start');
+      return [
+        [`<div class="nm"><span class="dot ${st[0]}"></span><div style="min-width:0"><b>${esc(unitName(u.unit))}</b>${u.self ? ' <span class="tag">PiMon</span>' : ''}${u.scope === 'user' ? ' <span class="tag">--user</span>' : ''}<span class="sub">${esc(u.desc)}</span></div></div>`, ''],
+        [badge(st), 'hide-sm'],
+        [`<span class="muted">${esc(u.enabled || '—')}</span>`, 'hide-sm'],
+        [u.mem != null ? fmtBytes(u.mem) : '<span class="faint">—</span>', 'num'],
+        [up ? fmtPct(u.cpu) : '<span class="faint">—</span>', 'num hide-sm'],
+        [up && u.since ? fmtDur(Date.now() / 1000 - u.since) : '<span class="faint">—</span>', 'num hide-sm'],
+        [`<div class="act" data-unit="${esc(u.unit)}" data-scope="${esc(u.scope)}">${acts}</div>`, ''],
+      ];
+    });
+    const sys = ss.filter(u => (filter === 'all' || (filter === 'failed' ? u.active === 'failed' : u.active === 'active' && u.sub === 'running'))
+      && (!q || (u.unit + ' ' + u.desc).toLowerCase().includes(q)));
+    $('#u-sempty').classList.toggle('hidden', sys.length > 0);
+    keyed($('#u-sys'), sys, u => u.unit, u => {
+      const st = unitState(u);
+      return [[`<div class="nm"><span class="dot ${st[0]}"></span><span class="mono">${esc(unitName(u.unit))}</span>${u.self ? ' <span class="tag">PiMon</span>' : ''}</div>`, ''],
+        [`<span class="muted">${esc(u.desc)}</span>`, 'hide-sm'], [`<span class="muted">${esc(st[1])}</span>`, ''], ['', 'num']];
+    });
+  };
+  $('#u-seg').onclick = e => { const b = e.target.closest('button'); if (!b) return; filter = b.dataset.f; [...$('#u-seg').children].forEach(x => x.classList.toggle('on', x === b)); render(); };
+  $('#u-q').oninput = e => { q = e.target.value.trim().toLowerCase(); render(); };
+  $('#u-rows').onclick = e => {
+    const b = e.target.closest('button[data-act]'); if (!b) return;
+    const a = b.closest('.act');
+    runAction(b, '/api/systemd/action', { scope: a.dataset.scope, unit: a.dataset.unit, action: b.dataset.act }, unitName(a.dataset.unit));
+  };
+  return { topics: ['systemd'], update: render };
+};
+
+// ---------- tailscale ----------
+PAGES['/tailscale'] = view => {
+  view.innerHTML = `
+  <div class="head"><div><h1>${LOGO.tailscale()}Tailscale</h1><div class="sub" id="t-sub">&nbsp;</div></div></div>
+  <div class="card tscroll"><table class="t">
+    <thead><tr><th>Machine</th><th>Address</th><th class="hide-sm">OS</th><th>Status</th><th class="hide-sm">Connection</th><th class="num hide-sm">Traffic ↓ / ↑</th></tr></thead>
+    <tbody id="t-rows"></tbody></table><div class="empty hidden" id="t-empty"></div></div>`;
+  $('#t-rows').onclick = e => {
+    const c = e.target.closest('.copy'); if (!c) return;
+    navigator.clipboard?.writeText(c.textContent).then(() => toast('Copied ' + c.textContent), () => {});
+  };
+  return {
+    topics: ['tailscale'],
+    update(t, d) {
+      const ps = (d.peers || []).slice().sort(sortPeers);
+      setText($('#t-sub'), d.available ? `${d.tailnet} · ${ps.filter(p => p.online).length} of ${ps.length} online · v${d.version}` : 'Tailscale is not available');
+      const empty = $('#t-empty');
+      empty.classList.toggle('hidden', ps.length > 0);
+      setText(empty, d.available ? 'No machines' : d.error || 'Tailscale unavailable');
+      keyed($('#t-rows'), ps, p => p.name, p => [
+        [`<div class="nm">${osLogo(p.os)}<div style="min-width:0"><b>${esc(p.name)}</b>${p.self ? ' <span class="tag">this device</span>' : ''}${p.exitNode ? ' <span class="tag">exit node</span>' : ''}<span class="sub">${esc(p.dns)}</span></div></div>`, ''],
+        [p.ips.map((ip, i) => `<span class="mono copy${i ? ' muted' : ''}" title="Copy" style="display:block;width:max-content">${esc(ip)}</span>`).slice(0, 2).join(''), ''],
+        [`<span class="muted">${esc(osName(p.os))}</span>`, 'hide-sm'],
+        [p.online ? badge(['ok', p.self ? 'Online' : p.active ? 'Active' : 'Online']) : `${badge(['', 'Offline'])}<div class="muted" style="font-size:12px;margin-top:3px">${fmtAgo(p.lastSeen)}</div>`, ''],
+        [p.self ? '<span class="faint">—</span>' : p.online ? (p.direct ? '<span class="badge acc">Direct</span>' : p.relay ? `<span class="badge">Relay · ${esc(p.relay)}</span>` : '<span class="muted">Idle</span>') : '<span class="faint">—</span>', 'hide-sm'],
+        [p.rx || p.tx ? `${fmtBytes(p.rx)}<br><span class="muted">${fmtBytes(p.tx)}</span>` : '<span class="faint">—</span>', 'num hide-sm'],
+      ]);
+    },
+  };
+};
+
+// ---------- settings ----------
+const ACCENTS = ['#4c8dff', '#22c55e', '#f59e0b', '#ef4444', '#c51a4a', '#a855f7', '#06b6d4', '#e7e8ea'];
+const BGS = ['#0e0f11', '#000000', '#15171c', '#0f1720', '#1a1614', '#f6f6f4', '#ffffff'];
+PAGES['/settings'] = view => {
+  let cur = { ...S.theme };
+  view.innerHTML = `
+  <div class="head"><div><h1>${ic('i-gear')}Settings</h1><div class="sub">Saved on the server — applies to every device</div></div></div>
+  <div class="grid">
+    <div class="card">
+      <div class="card-h"><h2>Appearance</h2></div>
+      <div class="set-row"><div>Accent color<div class="d">Charts, highlights, active items</div></div>
+        <div class="swatches" id="st-acc">${ACCENTS.map(c => `<button class="sw" data-c="${c}" style="background:${c}" title="${c}"></button>`).join('')}
+          <label class="picker"><input type="color" id="st-accp"><input type="text" id="st-acct" maxlength="7" spellcheck="false"></label></div></div>
+      <div class="set-row"><div>Background color<div class="d">Surfaces and text adapt automatically</div></div>
+        <div class="swatches" id="st-bg">${BGS.map(c => `<button class="sw" data-c="${c}" style="background:${c}" title="${c}"></button>`).join('')}
+          <label class="picker"><input type="color" id="st-bgp"><input type="text" id="st-bgt" maxlength="7" spellcheck="false"></label></div></div>
+      <div class="set-row"><div></div><div class="toolbar"><button class="btn primary" id="st-save">Save</button><button class="btn" id="st-reset">Reset to default</button><span class="muted" id="st-msg"></span></div></div>
+    </div>
+    <div class="card">
+      <div class="card-h"><h2>Session</h2></div>
+      <div class="set-row"><div>Access<div class="d">LAN is trusted; tailnet requires login</div></div>
+        <div class="toolbar"><span class="badge ${S.me?.net === 'tailscale' ? 'acc' : 'ok'}">${S.me?.net === 'tailscale' ? 'via Tailscale · signed in' : 'via LAN · no login needed'}</span>
+        ${S.me?.net === 'tailscale' ? `<button class="btn" id="st-logout">${ic('i-logout')}<span>Sign out</span></button>` : ''}</div></div>
+      <div class="set-row"><div>Version</div><div class="muted mono">PiMon ${esc(S.me?.version || '')}</div></div>
+    </div>
+  </div>`;
+  const sync = () => {
+    applyTheme(cur);
+    $('#st-accp').value = cur.accent; $('#st-acct').value = cur.accent;
+    $('#st-bgp').value = cur.bg; $('#st-bgt').value = cur.bg;
+    document.querySelectorAll('#st-acc .sw').forEach(b => b.classList.toggle('on', b.dataset.c === cur.accent));
+    document.querySelectorAll('#st-bg .sw').forEach(b => b.classList.toggle('on', b.dataset.c === cur.bg));
+  };
+  const set = (k, v) => { v = v.toLowerCase(); if (/^#[0-9a-f]{6}$/.test(v)) { cur[k] = v; sync(); } };
+  $('#st-acc').onclick = e => { const b = e.target.closest('.sw'); if (b) set('accent', b.dataset.c); };
+  $('#st-bg').onclick = e => { const b = e.target.closest('.sw'); if (b) set('bg', b.dataset.c); };
+  $('#st-accp').oninput = e => set('accent', e.target.value);
+  $('#st-bgp').oninput = e => set('bg', e.target.value);
+  $('#st-acct').onchange = e => set('accent', e.target.value.startsWith('#') ? e.target.value : '#' + e.target.value);
+  $('#st-bgt').onchange = e => set('bg', e.target.value.startsWith('#') ? e.target.value : '#' + e.target.value);
+  $('#st-reset').onclick = () => { cur = { accent: ACCENTS[0], bg: BGS[0] }; sync(); };
+  $('#st-save').onclick = async () => {
+    try { const r = await api('PUT', '/api/settings', cur); S.theme = { accent: r.accent, bg: r.bg }; toast('Settings saved'); }
+    catch (e) { toast(e.message, true); }
+  };
+  const lo = $('#st-logout');
+  if (lo) lo.onclick = async () => { await api('POST', '/api/logout').catch(() => {}); S.me.authed = false; route(); };
+  sync();
+  return {
+    topics: [],
+    leave() { applyTheme(S.theme); },
+  };
+};
+
+// ---------- login ----------
+function loginPage() {
+  $('#root').innerHTML = `<div class="login"><div class="card">
+    <div class="hero"><div class="pi">${logo('raspberrypi')}</div><div><b style="font-size:16px">PiMon</b><div class="muted" style="font-size:12.5px">${ic('i-lock', 'i')} Tailnet access</div></div></div>
+    <h1>Sign in</h1><div class="muted" style="font-size:13px">You're connecting over Tailscale, so a login is required.</div>
+    <form id="lf">
+      <label class="field"><span class="label">ID</span><input type="text" name="user" autocomplete="username" autocapitalize="off" required autofocus></label>
+      <label class="field"><span class="label">Password</span><input type="password" name="pass" autocomplete="current-password" required></label>
+      <div class="err" id="lerr"></div>
+      <button class="btn primary" type="submit">Sign in</button>
+    </form></div></div>`;
+  $('#lf').onsubmit = async e => {
+    e.preventDefault();
+    const f = new FormData(e.target), btn = e.target.querySelector('button');
+    btn.disabled = true; setText($('#lerr'), '');
+    try {
+      await api('POST', '/api/login', { user: f.get('user'), pass: f.get('pass') });
+      S.me = await api('GET', '/api/me');
+      await boot2();
+    } catch (err) { setText($('#lerr'), err.message); btn.disabled = false; }
+  };
+}
+
+// ---------- boot ----------
+async function boot2() {
+  try { const st = await api('GET', '/api/settings'); S.theme = st; applyTheme(st); } catch (e) {}
+  $('#root').innerHTML = '';
+  route();
+}
+(async function boot() {
+  try { S.me = await api('GET', '/api/me'); } catch (e) { S.me = { authRequired: false, authed: true }; }
+  try { const t = JSON.parse(localStorage.getItem('pimon.theme')); if (t) S.theme = t; } catch (e) {}
+  if (S.me.authRequired && !S.me.authed) return loginPage();
+  boot2();
+})();
