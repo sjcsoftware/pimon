@@ -76,12 +76,18 @@ async function api(method, url, body) {
   return j;
 }
 
-function toast(msg, bad) {
+function toast(msg, bad, action) {
   const el = document.createElement('div');
   el.className = 'toast' + (bad ? ' bad' : '');
   el.innerHTML = `<span class="dot ${bad ? 'bad' : 'ok'}"></span><span>${esc(msg)}</span>`;
+  if (action) {
+    const b = document.createElement('button');
+    b.className = 'btn primary'; b.textContent = action.label;
+    b.onclick = () => { el.remove(); action.fn(); };
+    el.appendChild(b);
+  }
   $('#toasts').appendChild(el);
-  setTimeout(() => el.remove(), bad ? 6000 : 3000);
+  setTimeout(() => el.remove(), action ? 15000 : bad ? 6000 : 3000);
 }
 
 // ---------- state ----------
@@ -213,13 +219,14 @@ const NAV = [
   ['/docker', 'Docker', `<svg class="logo nav-ic"><use href="#l-docker"/></svg>`],
   ['/systemd', 'Systemd', `<svg class="logo nav-ic"><use href="#l-systemd"/></svg>`],
   ['/tailscale', 'Tailscale', `<svg class="logo nav-ic"><use href="#l-tailscale"/></svg>`],
+  ['/files', 'Files', ic('i-folder', 'i nav-ic')],
 ];
 function shell() {
   const root = $('#root');
   root.innerHTML = `<div class="app">
     <nav class="nav">
       <a class="brand" href="/">${logo('raspberrypi')}<span>PiMon</span></a>
-      ${NAV.map(([p, n, i]) => `<a href="${p}" data-nav="${p}">${i}<span>${n}</span></a>`).join('')}
+      ${NAV.filter(([p]) => p !== '/files' || S.me?.files !== false).map(([p, n, i]) => `<a href="${p}" data-nav="${p}">${i}<span>${n}</span></a>`).join('')}
       <div class="grow"></div>
       <a href="/settings" data-nav="/settings">${ic('i-gear', 'i nav-ic')}<span>Settings</span></a>
       <div class="nav-host" id="navhost"></div>
@@ -233,7 +240,7 @@ function updateNavHost(s) {
 
 document.addEventListener('click', e => {
   const a = e.target.closest('a[href^="/"]');
-  if (!a || e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0) return;
+  if (!a || a.hasAttribute('download') || e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0) return;
   e.preventDefault();
   if (a.getAttribute('href') !== location.pathname) history.pushState(null, '', a.getAttribute('href'));
   route();
@@ -248,6 +255,7 @@ function route() {
   const P = PAGES[path] || PAGES['/'];
   document.querySelectorAll('[data-nav]').forEach(a => a.classList.toggle('on', a.dataset.nav === (PAGES[path] ? path : '/')));
   charts.clear();
+  closeMenu();
   page?.leave?.();
   const view = $('#view');
   view.innerHTML = '';
@@ -680,6 +688,483 @@ PAGES['/tailscale'] = view => {
       ]);
     },
   };
+};
+
+// ---------- files ----------
+const FX = {};
+for (const [k, v] of Object.entries({
+  image: 'png jpg jpeg jfif pjpeg pjp gif webp avif bmp ico cur svg apng heic heif',
+  video: 'mp4 m4v webm ogv mov mkv',
+  audio: 'mp3 wav ogg oga opus flac m4a aac weba',
+  pdf: 'pdf',
+  font: 'ttf otf woff woff2',
+  archive: 'zip jar war apk docx xlsx pptx odt ods odp epub whl tar tgz tbz tbz2',
+  md: 'md markdown mdown mkd',
+  csv: 'csv tsv',
+  json: 'json geojson webmanifest ipynb jsonl',
+  code: 'js mjs cjs ts tsx jsx go py rb rs c h cc cpp hpp java kt swift sh bash zsh fish ps1 lua pl php html htm xhtml css scss less xml yaml yml toml ini cfg conf env sql vue svelte dart service timer socket mount desktop lock gradle properties mk cmake diff patch',
+  text: 'txt log text rst nfo out list csr pem crt pub key',
+})) for (const x of v.split(' ')) FX[x] = k;
+const fext = n => { const i = n.lastIndexOf('.'); return i > 0 ? n.slice(i + 1).toLowerCase() : ''; };
+function fkind(e) {
+  if (e.kind === 'd') return 'dir';
+  if (e.kind !== 'f') return 'special';
+  const n = e.name.toLowerCase();
+  if (/\.tar\.(gz|bz2)$/.test(n)) return 'archive';
+  return FX[fext(n)] || 'other';
+}
+const FICON = { dir: 'i-folder', image: 'i-image', video: 'i-film', audio: 'i-music', archive: 'i-archive', code: 'i-code', json: 'i-code', md: 'i-file-text', text: 'i-file-text', csv: 'i-file-text', pdf: 'i-file-text', font: 'i-type' };
+const ficon = e => { const k = fkind(e); return ic(FICON[k] || 'i-file', 'i' + (k === 'dir' ? ' dir' : '')); };
+const pjoin = (d, n) => (d === '/' ? '' : d) + '/' + n;
+const pdir = p => p.slice(0, p.lastIndexOf('/')) || '/';
+const rawURL = (p, dl) => '/api/files/raw?path=' + encodeURIComponent(p) + (dl ? '&dl=1' : '');
+const dtShort = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+const dtYear = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+const fmtDate = t => { if (!t) return '—'; const d = new Date(t * 1000); return d.getFullYear() === new Date().getFullYear() ? dtShort.format(d) : dtYear.format(d); };
+const TEXT_MAX = 256 * 1024;
+
+// ----- context menu -----
+let menuEl = null;
+function closeMenu() { if (menuEl) { menuEl._btn?.classList.remove('on'); menuEl.remove(); menuEl = null; } }
+function openMenu(btn, title, items) {
+  const again = menuEl && menuEl._btn === btn;
+  closeMenu();
+  if (again) return;
+  const m = document.createElement('div');
+  m.className = 'menu';
+  m.innerHTML = `<div class="mh">${esc(title)}</div>` + items.map(([id, icon, label], i) => `<button data-i="${i}">${ic(icon)}<span>${label}</span></button>`).join('');
+  m.onclick = e => { const b = e.target.closest('button'); if (!b) return; closeMenu(); items[b.dataset.i][3](); };
+  document.body.appendChild(m);
+  const r = btn.getBoundingClientRect(), mw = m.offsetWidth, mh = m.offsetHeight;
+  m.style.left = Math.max(8, Math.min(r.right - mw, innerWidth - mw - 8)) + 'px';
+  m.style.top = (r.bottom + 4 + mh > innerHeight - 8 ? Math.max(8, r.top - mh - 4) : r.bottom + 4) + 'px';
+  m._btn = btn; btn.classList.add('on');
+  menuEl = m;
+  m.querySelector('button')?.focus({ preventScroll: true });
+}
+document.addEventListener('pointerdown', e => { if (menuEl && !menuEl.contains(e.target) && !menuEl._btn.contains(e.target)) closeMenu(); }, true);
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeMenu(); });
+window.addEventListener('resize', closeMenu);
+document.addEventListener('scroll', e => { if (menuEl && !menuEl.contains(e.target)) closeMenu(); }, true);
+
+// ----- clipboard / download / share -----
+function copyTextFallback(t) {
+  const ta = document.createElement('textarea');
+  ta.value = t; ta.setAttribute('readonly', ''); ta.style.cssText = 'position:fixed;opacity:0;top:0;left:0';
+  document.body.appendChild(ta); ta.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch (e) {}
+  ta.remove();
+  return ok;
+}
+async function copyText(t) {
+  if (navigator.clipboard && window.isSecureContext) { try { await navigator.clipboard.writeText(t); return true; } catch (e) {} }
+  return copyTextFallback(t);
+}
+async function fetchOK(url, opts) {
+  const r = await fetch(url, opts);
+  if (!r.ok && r.status !== 206) { const j = await r.json().catch(() => ({})); throw new Error(j.error || r.statusText); }
+  return r;
+}
+function pngBlob(url) {
+  return new Promise((res, rej) => {
+    const img = new Image();
+    img.onload = () => {
+      const c = document.createElement('canvas');
+      c.width = img.naturalWidth || 512; c.height = img.naturalHeight || 512;
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      c.toBlob(b => (b ? res(b) : rej(new Error('Could not encode image'))), 'image/png');
+    };
+    img.onerror = () => rej(new Error('Could not decode image'));
+    img.src = url;
+  });
+}
+const textish = k => ['code', 'json', 'md', 'text', 'csv'].includes(k);
+async function fileCopy(p, e) {
+  const k = fkind(e), secure = window.isSecureContext && navigator.clipboard;
+  const pathOnly = async why => { if (await copyText(p)) toast(`Copied path${why ? ' · ' + why : ''}`); else toast('Clipboard is unavailable', true); };
+  if (e.kind !== 'f') return pathOnly();
+  try {
+    if (k === 'image' && secure && window.ClipboardItem) {
+      // The promise is handed to ClipboardItem synchronously so Safari keeps the user gesture.
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob(rawURL(p)) })]);
+      return toast('Copied image ' + e.name);
+    }
+    if (textish(k) || (k === 'other' && e.size <= TEXT_MAX)) {
+      if (e.size > 4 * 1024 * 1024) return pathOnly('file too large to copy as text');
+      const textP = fetchOK(rawURL(p)).then(r => r.arrayBuffer()).then(b => {
+        const u = new Uint8Array(b);
+        if (u.subarray(0, 8000).includes(0)) throw new Error('binary');
+        return new TextDecoder().decode(u);
+      });
+      if (secure && window.ClipboardItem) {
+        try {
+          await navigator.clipboard.write([new ClipboardItem({ 'text/plain': textP.then(t => new Blob([t], { type: 'text/plain' })) })]);
+          return toast('Copied contents of ' + e.name);
+        } catch (err) { if (err.message === 'binary') return pathOnly('binary file'); }
+      }
+      const t = await textP;
+      if (copyTextFallback(t)) return toast('Copied contents of ' + e.name);
+      return toast('Ready to copy ' + e.name, false, { label: 'Copy', fn: () => (copyTextFallback(t) ? toast('Copied contents of ' + e.name) : toast('Clipboard is unavailable', true)) });
+    }
+  } catch (err) {
+    if (err.message === 'binary') return pathOnly('binary file');
+    if (k !== 'image') return toast(err.message, true);
+  }
+  pathOnly(k === 'image' && !secure ? 'copying images needs HTTPS' : 'browsers can only copy text and images');
+}
+function fileDownload(p, e) {
+  const a = document.createElement('a');
+  a.href = rawURL(p, true); a.download = e.kind === 'd' ? '' : e.name;
+  document.body.appendChild(a); a.click(); a.remove();
+  toast(e.kind === 'd' ? `Zipping ${e.name || '/'}…` : `Downloading ${e.name}`);
+}
+const fileLink = (p, e) => location.origin + '/files?p=' + encodeURIComponent(e.kind === 'd' ? p : pdir(p)) + (e.kind === 'd' ? '' : '&f=' + encodeURIComponent(e.name));
+async function fileShare(p, e) {
+  const link = fileLink(p, e);
+  if (!navigator.share) {
+    if (await copyText(link)) toast(window.isSecureContext ? 'Sharing is not supported here · link copied' : 'Sharing needs HTTPS · link copied');
+    else toast('Sharing is not supported by this browser', true);
+    return;
+  }
+  const doShare = async data => {
+    try { await navigator.share(data); }
+    catch (err) {
+      if (err.name === 'AbortError') return;
+      if (err.name === 'NotAllowedError') return toast(`${e.name} is ready to share`, false, { label: 'Share', fn: () => navigator.share(data).catch(() => {}) });
+      toast(err.message, true);
+    }
+  };
+  if (e.kind === 'f' && e.size <= 50 * 1024 * 1024 && navigator.canShare) {
+    try {
+      const r = await fetchOK(rawURL(p));
+      const f = new File([await r.blob()], e.name, { type: (r.headers.get('Content-Type') || '').split(';')[0] || 'application/octet-stream' });
+      if (navigator.canShare({ files: [f] })) return doShare({ files: [f], title: e.name });
+    } catch (err) { return toast(err.message, true); }
+  }
+  doShare({ title: e.name, url: link });
+}
+
+// ----- previews -----
+function hexDump(u) {
+  const n = Math.min(u.length, 4096), hx = b => b.toString(16).padStart(2, '0');
+  let out = '';
+  for (let o = 0; o < n; o += 16) {
+    const row = u.subarray(o, Math.min(o + 16, n));
+    let h = '', a = '';
+    for (let i = 0; i < 16; i++) {
+      h += (i < row.length ? hx(row[i]) : '  ') + (i === 7 ? '  ' : ' ');
+      if (i < row.length) a += row[i] >= 32 && row[i] < 127 ? String.fromCharCode(row[i]) : '.';
+    }
+    out += o.toString(16).padStart(8, '0') + '  ' + h + ' ' + a + '\n';
+  }
+  return out;
+}
+function codeView(t) {
+  if (t.endsWith('\n')) t = t.slice(0, -1);
+  let lines = 1;
+  for (let i = 0; i < t.length; i++) if (t.charCodeAt(i) === 10) lines++;
+  let ln = '';
+  for (let i = 1; i <= lines; i++) ln += i + '\n';
+  return `<div class="pv-code"><pre class="ln">${ln}</pre><pre class="tx">${esc(t)}</pre></div>`;
+}
+function parseCSV(t, sep, max) {
+  const rows = []; let row = [], f = '', q = false;
+  for (let i = 0; i < t.length && rows.length < max; i++) {
+    const c = t[i];
+    if (q) { if (c === '"') { if (t[i + 1] === '"') { f += '"'; i++; } else q = false; } else f += c; }
+    else if (c === '"' && f === '') q = true;
+    else if (c === sep) { row.push(f); f = ''; }
+    else if (c === '\n' || c === '\r') { if (c === '\r' && t[i + 1] === '\n') i++; row.push(f); rows.push(row); row = []; f = ''; }
+    else f += c;
+  }
+  if ((f || row.length) && rows.length < max) { row.push(f); rows.push(row); }
+  return rows;
+}
+function mdInline(s) {
+  const codes = [];
+  s = s.replace(/`([^`]+)`/g, (m, c) => { codes.push(c); return '\u0000' + (codes.length - 1) + '\u0000'; });
+  s = esc(s)
+    .replace(/!?\[([^\]]*)\]\(([^)\s]+)(?:\s+&quot;[^)]*&quot;)?\)/g, (m, t, u) => (/^https?:\/\//i.test(u) ? `<a href="${u}" target="_blank" rel="noopener noreferrer">${t || u}</a>` : t))
+    .replace(/\*\*(.+?)\*\*|__(.+?)__/g, (m, a, b) => `<b>${a || b}</b>`)
+    .replace(/(^|[^\w*])\*(?!\s)(.+?)\*(?!\w)/g, '$1<i>$2</i>')
+    .replace(/~~(.+?)~~/g, '<s>$1</s>');
+  return s.replace(/\u0000(\d+)\u0000/g, (m, i) => `<code>${esc(codes[i])}</code>`);
+}
+function mdRender(src) {
+  const L = src.replace(/\r\n?/g, '\n').split('\n');
+  let out = '', i = 0;
+  const cells = l => l.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim());
+  while (i < L.length) {
+    const l = L[i];
+    let m;
+    if (!l.trim()) { i++; continue; }
+    if ((m = l.match(/^\s*(```|~~~)/))) {
+      const buf = []; i++;
+      while (i < L.length && !L[i].trim().startsWith(m[1])) buf.push(L[i++]);
+      i++; out += `<pre><code>${esc(buf.join('\n'))}</code></pre>`; continue;
+    }
+    if ((m = l.match(/^(#{1,6})\s+(.*?)\s*#*$/))) { const n = Math.min(m[1].length, 4); out += `<h${n}>${mdInline(m[2])}</h${n}>`; i++; continue; }
+    if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(l)) { out += '<hr>'; i++; continue; }
+    if (/^\s*>/.test(l)) {
+      const buf = [];
+      while (i < L.length && /^\s*>/.test(L[i])) buf.push(L[i++].replace(/^\s*>\s?/, ''));
+      out += `<blockquote>${mdRender(buf.join('\n'))}</blockquote>`; continue;
+    }
+    if (l.includes('|') && i + 1 < L.length && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(L[i + 1])) {
+      const head = cells(l); i += 2;
+      let body = '';
+      while (i < L.length && L[i].includes('|') && L[i].trim()) body += '<tr>' + cells(L[i++]).map(c => `<td>${mdInline(c)}</td>`).join('') + '</tr>';
+      out += `<table><thead><tr>${head.map(c => `<th>${mdInline(c)}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table>`; continue;
+    }
+    if ((m = l.match(/^\s*([-*+]|\d+[.)])\s+/))) {
+      const ol = /\d/.test(m[1]), items = [];
+      while (i < L.length && (m = L[i].match(/^\s*([-*+]|\d+[.)])\s+(.*)$/))) {
+        let it = m[2]; i++;
+        while (i < L.length && L[i].trim() && /^\s{2,}/.test(L[i]) && !/^\s*([-*+]|\d+[.)])\s+/.test(L[i])) it += ' ' + L[i++].trim();
+        items.push(it.replace(/^\[([ xX])\]\s+/, (x, c) => (c === ' ' ? '☐ ' : '☑ ')));
+      }
+      out += `<${ol ? 'ol' : 'ul'}>${items.map(t => `<li>${mdInline(t)}</li>`).join('')}</${ol ? 'ol' : 'ul'}>`; continue;
+    }
+    const buf = [];
+    while (i < L.length && L[i].trim() && !/^(#{1,6}\s|\s*(```|~~~)|\s*>|\s*([-*+]|\d+[.)])\s+)/.test(L[i])) buf.push(L[i++]);
+    if (!buf.length) buf.push(L[i++]);
+    out += `<p>${mdInline(buf.join('\n')).replace(/ {2,}\n/g, '<br>')}</p>`;
+  }
+  return out;
+}
+async function fetchHead(p, signal) {
+  const r = await fetchOK(rawURL(p), { headers: { Range: `bytes=0-${TEXT_MAX - 1}` }, signal });
+  const u = new Uint8Array(await r.arrayBuffer());
+  const cr = r.headers.get('Content-Range'), total = cr ? +cr.split('/')[1] : u.length;
+  return { u: u.subarray(0, TEXT_MAX), truncated: total > TEXT_MAX || u.length > TEXT_MAX, total };
+}
+const pvNote = s => `<div class="note">${s}</div>`;
+async function renderPreview(body, p, e, info, signal) {
+  const k = fkind(e), url = rawURL(p);
+  const fail = msg => { body.innerHTML = `<div class="empty">${esc(msg)}</div>`; };
+  const media = el => { el.onerror = () => fail("This format can't be played by your browser"); };
+  switch (k) {
+    case 'dir': {
+      body.innerHTML = `<div class="pv-dir">${ic('i-folder')}<div>${info.items != null ? `${info.items >= 10000 ? '10000+' : info.items} item${info.items === 1 ? '' : 's'}` : ''}</div><button class="btn primary" data-open>Open folder</button></div>`;
+      return;
+    }
+    case 'special': return fail('Devices, sockets and pipes have no preview');
+    case 'image': {
+      body.innerHTML = `<div class="pv-img"><img alt="" decoding="async"></div><div class="note"></div>`;
+      const img = body.querySelector('img');
+      img.onload = () => setText(body.querySelector('.note'), `${img.naturalWidth} × ${img.naturalHeight} px`);
+      img.onerror = () => fail("This image format can't be displayed by your browser");
+      img.src = url;
+      return;
+    }
+    case 'video': body.innerHTML = `<video controls preload="metadata" playsinline></video>`; media(body.firstChild); body.firstChild.src = url; return;
+    case 'audio': body.innerHTML = `<audio controls preload="metadata"></audio>`; media(body.firstChild); body.firstChild.src = url; return;
+    case 'pdf': body.innerHTML = `<iframe title="${esc(e.name)}"></iframe>`; body.firstChild.src = url; return;
+    case 'font': {
+      const fam = 'pv' + Math.random().toString(36).slice(2);
+      const ff = new FontFace(fam, `url("${url}")`);
+      await ff.load();
+      if (signal.aborted) return;
+      document.fonts.add(ff);
+      const s = 'The quick brown fox jumps over the lazy dog';
+      body.innerHTML = `<div class="pv-font" style="font-family:'${fam}'">${[40, 28, 20, 15].map(z => `<div style="font-size:${z}px">${s}</div>`).join('')}<div style="font-size:20px">ABCDEFGHIJKLMNOPQRSTUVWXYZ<br>abcdefghijklmnopqrstuvwxyz<br>0123456789 !@#$%&amp;*()</div></div>`;
+      return;
+    }
+    case 'archive': {
+      const j = await fetchOK('/api/files/archive?path=' + encodeURIComponent(p), { signal }).then(r => r.json());
+      const ents = j.entries || [];
+      const files = ents.filter(x => !x.dir), tot = files.reduce((a, x) => a + x.size, 0);
+      body.innerHTML = `<div class="pv-tbl"><table><thead><tr><th>Name</th><th>Size</th></tr></thead><tbody>${ents.map(x => `<tr><td class="mono" title="${esc(x.name)}">${esc(x.name)}</td><td>${x.dir ? '' : fmtBytes(x.size)}</td></tr>`).join('')}</tbody></table></div>`
+        + pvNote(`${files.length} file${files.length === 1 ? '' : 's'} · ${fmtBytes(tot)} uncompressed${j.truncated ? ' · list truncated' : ''}`);
+      return;
+    }
+  }
+  // Everything else: sniff the first 256 KB and show text or a hex dump.
+  const { u, truncated, total } = await fetchHead(p, signal);
+  if (signal.aborted) return;
+  const trunc = truncated ? pvNote(`Showing the first ${fmtBytes(TEXT_MAX)} of ${fmtBytes(total)}`) : '';
+  if (!u.length) return fail('Empty file');
+  if (u.subarray(0, 8000).includes(0)) {
+    body.innerHTML = `<div class="pv-code"><pre class="hex">${esc(hexDump(u))}</pre></div>` + pvNote(`Binary file · hex dump of the first ${fmtBytes(Math.min(u.length, 4096))}`);
+    return;
+  }
+  const t = new TextDecoder().decode(u);
+  const tabs = (a, b) => `<div class="pv-tabs"><div class="seg"><button class="on" data-v="0">${a}</button><button data-v="1">${b}</button></div></div>`;
+  const toggle = (rendered) => {
+    body.innerHTML = tabs('Preview', 'Source') + `<div data-pane="0">${rendered}</div><div data-pane="1" class="hidden">${codeView(t)}</div>` + trunc;
+    body.querySelector('.seg').onclick = ev => {
+      const b = ev.target.closest('button'); if (!b) return;
+      body.querySelectorAll('.seg button').forEach(x => x.classList.toggle('on', x === b));
+      body.querySelectorAll('[data-pane]').forEach(x => x.classList.toggle('hidden', x.dataset.pane !== b.dataset.v));
+    };
+  };
+  if (k === 'md') return toggle(`<div class="pv-md">${mdRender(t)}</div>`);
+  if (k === 'csv') {
+    const rows = parseCSV(t, fext(e.name) === 'tsv' ? '\t' : ',', 501);
+    if (rows.length > 1) {
+      const [h, ...rs] = rows;
+      return toggle(`<div class="pv-tbl"><table><thead><tr>${h.map(c => `<th>${esc(c)}</th>`).join('')}</tr></thead><tbody>${rs.slice(0, 500).map(r => `<tr>${r.map(c => `<td title="${esc(c)}">${esc(c)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`
+        + (rs.length >= 500 ? pvNote('Showing the first 500 rows') : ''));
+    }
+  }
+  if (k === 'json' && !truncated && fext(e.name) !== 'jsonl') {
+    try { body.innerHTML = codeView(JSON.stringify(JSON.parse(t), null, 2)); return; } catch (err) {}
+  }
+  body.innerHTML = codeView(t) + trunc;
+}
+
+PAGES['/files'] = view => {
+  const st = { dir: '/', ents: [], q: '', hidden: localStorage.getItem('pimon.hidden') === '1', sort: 'name', desc: false, sel: null, ctl: null, req: 0 };
+  view.innerHTML = `
+  <div class="head"><div><h1>${ic('i-folder')}Files</h1><div class="sub" id="f-sub">Read-only view of this machine's filesystem</div></div>
+    <div class="toolbar">
+      <button class="btn tog${st.hidden ? ' on' : ''}" id="f-hid" title="Show files starting with a dot">${ic('i-eye')}<span>Hidden</span></button>
+      <label class="search">${ic('i-search')}<input id="f-q" placeholder="Filter, or type /path" autocomplete="off" spellcheck="false"></label>
+    </div></div>
+  <div class="fx">
+    <div class="card fx-list">
+      <div class="crumbs" id="f-crumbs"></div>
+      <div class="tscroll"><table class="t ft"><thead><tr>
+        <th class="sort" data-s="name">Name</th><th class="sort num" data-s="size">Size</th><th class="sort num hide-sm" data-s="mtime">Modified</th><th class="hide-sm">Mode</th><th></th>
+      </tr></thead><tbody id="f-rows"></tbody></table></div>
+      <div class="empty hidden" id="f-empty"></div>
+    </div>
+    <div class="card fx-prev idle" id="f-prev"></div>
+  </div>`;
+  const prev = $('#f-prev');
+  const placeholder = () => {
+    st.ctl?.abort(); st.sel = null;
+    prev.classList.add('idle');
+    prev.innerHTML = `<div class="ph">${ic('i-eye')}<div>Select a file to preview it here</div></div>`;
+    markSel();
+  };
+  const markSel = () => $('#f-rows').querySelectorAll('tr').forEach(tr => tr.classList.toggle('sel', st.sel != null && tr.dataset.n === st.sel));
+  const visible = () => {
+    const q = st.q.startsWith('/') ? '' : st.q.toLowerCase();
+    let es = st.ents.filter(e => (st.hidden || !e.name.startsWith('.')) && (!q || e.name.toLowerCase().includes(q)));
+    const f = st.sort === 'name' ? (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }) : (a, b) => a[st.sort] - b[st.sort] || a.name.localeCompare(b.name);
+    es.sort((a, b) => (b.kind === 'd') - (a.kind === 'd') || (st.desc ? -f(a, b) : f(a, b)));
+    return es;
+  };
+  const render = () => {
+    const es = visible();
+    $('#f-rows').innerHTML = es.map(e => {
+      const lk = e.link != null ? `<span class="lk${e.broken ? ' bad' : ''}">→ ${esc(e.link)}</span>` : '';
+      return `<tr data-n="${esc(e.name)}"${e.name.startsWith('.') ? ' class="dim"' : ''}>
+        <td><div class="nm">${ficon(e)}<div><b>${esc(e.name)}</b>${lk}</div></div></td>
+        <td class="num muted">${e.kind === 'f' ? fmtBytes(e.size) : '—'}</td>
+        <td class="num muted hide-sm">${fmtDate(e.mtime)}</td>
+        <td class="hide-sm"><span class="mono faint">${esc(e.mode)}</span></td>
+        <td class="kb"><button class="btn icon ghost" data-m title="Actions">${ic('i-dots')}</button></td></tr>`;
+    }).join('');
+    const hid = st.ents.length - st.ents.filter(e => !e.name.startsWith('.')).length;
+    const empty = $('#f-empty');
+    if (!empty.dataset.err) { empty.classList.toggle('hidden', es.length > 0); setText(empty, st.ents.length ? 'Nothing matches' : 'This folder is empty'); }
+    view.querySelectorAll('th.sort').forEach(th => { th.innerHTML = th.textContent.replace(/[↑↓]/g, '') + (th.dataset.s === st.sort ? `<span class="ar">${st.desc ? '↓' : '↑'}</span>` : ''); });
+    const dirs = st.ents.filter(e => e.kind === 'd').length;
+    setText($('#f-sub'), `${dirs} folder${dirs === 1 ? '' : 's'} · ${st.ents.length - dirs} file${st.ents.length - dirs === 1 ? '' : 's'}${!st.hidden && hid ? ` · ${hid} hidden` : ''}${st.truncated ? ' · showing first 10000' : ''}`);
+    markSel();
+  };
+  const crumbs = () => {
+    const parts = st.dir.split('/').filter(Boolean);
+    let acc = '';
+    $('#f-crumbs').innerHTML = `<button class="btn icon" data-p="${esc(pdir(st.dir))}" title="Up"${st.dir === '/' ? ' disabled' : ''}>${ic('i-up')}</button><button class="c" data-p="/">/</button>`
+      + parts.map((p, i) => { acc += '/' + p; return (i ? '<span class="sep">/</span>' : '') + `<button class="c" data-p="${esc(acc)}" title="${esc(acc)}">${esc(p)}</button>`; }).join('');
+  };
+  const load = async (dir, push, select) => {
+    const id = ++st.req;
+    try {
+      const j = await api('GET', '/api/files/list?path=' + encodeURIComponent(dir));
+      if (id !== st.req) return;
+      st.dir = j.path; st.ents = j.entries || []; st.truncated = j.truncated;
+      const empty = $('#f-empty'); delete empty.dataset.err;
+      const url = '/files' + (st.dir === '/' ? '' : '?p=' + encodeURIComponent(st.dir));
+      if (push) history.pushState(null, '', url); else history.replaceState(null, '', url + (select ? (url.includes('?') ? '&' : '?') + 'f=' + encodeURIComponent(select) : ''));
+      if (st.q) { st.q = ''; $('#f-q').value = ''; }
+      crumbs(); render();
+      const e = select && st.ents.find(x => x.name === select);
+      if (e) { preview(e); $('#f-rows').querySelector(`tr[data-n="${CSS.escape(select)}"]`)?.scrollIntoView({ block: 'center' }); }
+    } catch (err) {
+      if (id !== st.req) return;
+      if (err.status === 401) return route();
+      if (dir !== st.dir && st.ents.length) return toast(`${dir}: ${err.message}`, true);
+      st.dir = dir; st.ents = []; crumbs(); render();
+      const empty = $('#f-empty'); empty.dataset.err = '1'; empty.classList.remove('hidden'); setText(empty, err.message);
+    }
+  };
+  const full = e => pjoin(st.dir, e.name);
+  const preview = async e => {
+    st.ctl?.abort();
+    const ctl = st.ctl = new AbortController();
+    st.sel = e.name; markSel();
+    const p = full(e);
+    prev.classList.remove('idle');
+    prev.innerHTML = `<div class="pv-h"><div class="ico">${ficon(e)}</div><div class="t"><b title="${esc(e.name)}">${esc(e.name)}</b><span>${e.kind === 'f' ? fmtBytes(e.size) : e.kind === 'd' ? 'Folder' : 'Special file'}${e.link != null ? ' · symlink' : ''}</span></div>
+        <button class="btn icon ghost fx-close" title="Close">${ic('i-x')}</button></div>
+      <div class="pv-acts">${e.kind !== 'o' ? `<button class="btn" data-a="dl">${ic('i-download')}<span>Download${e.kind === 'd' ? ' .zip' : ''}</span></button>` : ''}<button class="btn" data-a="cp">${ic('i-copy')}<span>Copy</span></button><button class="btn" data-a="sh">${ic('i-share')}<span>Share</span></button></div>
+      <dl class="kv pv-meta" id="f-meta"><dt>Path</dt><dd class="mono" title="${esc(p)}">${esc(p)}</dd></dl>
+      <div class="pv-body" id="f-pv"><div class="empty">Loading…</div></div>`;
+    prev.scrollTop = 0;
+    prev.querySelector('.fx-close').onclick = placeholder;
+    prev.querySelector('.pv-acts').onclick = ev => { const b = ev.target.closest('button'); if (b) act(b.dataset.a, e); };
+    let info = {};
+    try {
+      info = await api('GET', '/api/files/stat?path=' + encodeURIComponent(p));
+      if (ctl.signal.aborted) return;
+      const en = info.entry || e;
+      setHTML($('#f-meta'), `<dt>Path</dt><dd class="mono" title="${esc(p)}">${esc(p)}</dd>${e.link != null ? `<dt>Target</dt><dd class="mono" title="${esc(e.link)}">${esc(e.link)}</dd>` : ''}
+        ${en.kind === 'f' ? `<dt>Size</dt><dd>${fmtBytes(en.size)}${en.size >= 1024 ? ` <span class="faint">(${en.size.toLocaleString()} B)</span>` : ''}</dd>` : ''}
+        <dt>Modified</dt><dd>${en.mtime ? new Date(en.mtime * 1000).toLocaleString() : '—'}</dd>
+        <dt>Mode</dt><dd class="mono">${esc(en.mode)}</dd>${info.owner ? `<dt>Owner</dt><dd>${esc(info.owner)}:${esc(info.group)}</dd>` : ''}
+        ${en.kind === 'f' ? `<dt>Type</dt><dd class="mono">${esc(info.mime)}</dd>` : ''}`);
+    } catch (err) { if (err.status === 401) return route(); }
+    const body = $('#f-pv');
+    try { await renderPreview(body, p, e, info, ctl.signal); }
+    catch (err) { if (!ctl.signal.aborted && body.isConnected) body.innerHTML = `<div class="empty">${esc(err.name === 'NetworkError' ? 'Preview failed' : err.message || 'Preview failed')}</div>`; }
+    const op = body.querySelector('[data-open]');
+    if (op) op.onclick = () => load(p, true);
+  };
+  const act = (a, e) => {
+    const p = full(e);
+    if (a === 'view') return preview(e);
+    if (a === 'dl') return fileDownload(p, e);
+    if (a === 'cp') return fileCopy(p, e);
+    if (a === 'sh') return fileShare(p, e);
+  };
+  $('#f-rows').onclick = ev => {
+    const tr = ev.target.closest('tr'); if (!tr) return;
+    const e = st.ents.find(x => x.name === tr.dataset.n); if (!e) return;
+    const mb = ev.target.closest('[data-m]');
+    if (mb) {
+      const items = [['view', 'i-eye', 'View', () => act('view', e)]];
+      if (e.kind !== 'o') items.push(['dl', 'i-download', e.kind === 'd' ? 'Download as .zip' : 'Download', () => act('dl', e)]);
+      items.push(['cp', 'i-copy', e.kind === 'f' ? 'Copy' : 'Copy path', () => act('cp', e)], ['sh', 'i-share', 'Share', () => act('sh', e)]);
+      return openMenu(mb, e.name, items);
+    }
+    if (e.kind === 'd') load(full(e), true); else preview(e);
+  };
+  $('#f-crumbs').onclick = ev => { const b = ev.target.closest('[data-p]'); if (b && !b.disabled) load(b.dataset.p, true); };
+  view.querySelector('thead').onclick = ev => {
+    const th = ev.target.closest('th.sort'); if (!th) return;
+    if (st.sort === th.dataset.s) st.desc = !st.desc; else { st.sort = th.dataset.s; st.desc = st.sort !== 'name'; }
+    render();
+  };
+  $('#f-hid').onclick = ev => { st.hidden = !st.hidden; ev.currentTarget.classList.toggle('on', st.hidden); localStorage.setItem('pimon.hidden', st.hidden ? '1' : '0'); render(); };
+  $('#f-q').oninput = ev => { st.q = ev.target.value.trim(); render(); };
+  $('#f-q').onkeydown = ev => {
+    if (ev.key !== 'Enter' || !st.q.startsWith('/')) return;
+    const p = st.q.replace(/\/+$/, '') || '/';
+    api('GET', '/api/files/stat?path=' + encodeURIComponent(p)).then(j => {
+      if (j.entry?.kind === 'd') load(p, true); else load(pdir(p), true, p.slice(p.lastIndexOf('/') + 1));
+    }).catch(err => toast(`${p}: ${err.message}`, true));
+  };
+  const onKey = ev => { if (ev.key === 'Escape' && !menuEl && st.sel != null) placeholder(); };
+  document.addEventListener('keydown', onKey);
+  const qs = new URLSearchParams(location.search);
+  placeholder();
+  load(qs.get('p') || '/', false, qs.get('f'));
+  return { topics: [], leave() { st.ctl?.abort(); document.removeEventListener('keydown', onKey); } };
 };
 
 // ---------- settings ----------

@@ -4,7 +4,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/sjcsoftware/pimon/main/install.sh | sudo bash
 #
 # Everything is asked interactively. For unattended installs set
-# PIMON_PORT, PIMON_USER and PIMON_PASS (and PIMON_YES=1).
+# PIMON_PORT, PIMON_FILES, PIMON_USER and PIMON_PASS (and PIMON_YES=1).
 set -euo pipefail
 
 REPO="sjcsoftware/pimon"
@@ -76,6 +76,17 @@ trap 'rm -rf "$TMP"' EXIT
 current_port() {
   [ -f "$UNIT" ] || return 0
   sed -n 's/.*-listen [^ ]*:\([0-9]\+\).*/\1/p' "$UNIT" 2>/dev/null | head -n1 || true
+}
+
+current_files() {
+  [ -f "$UNIT" ] || return 0
+  sed -n 's/.*-files \([^ ]*\).*/\1/p' "$UNIT" 2>/dev/null | head -n1 || true
+}
+
+default_files() { # the invoking user's home, else the whole filesystem
+  local h=""
+  [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] && h="$(getent passwd "$SUDO_USER" | cut -d: -f6)"
+  [ -n "$h" ] && [ -d "$h" ] && echo "$h" || echo /
 }
 
 port_busy() { # port_busy PORT -> true if something other than pimon listens
@@ -152,7 +163,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=$BIN -listen :$1 -state $STATE
+ExecStart=$BIN -listen :$1 -state $STATE -files $2
 Restart=on-failure
 RestartSec=3
 # Root is needed to read container cgroups/netns and to start/stop units and
@@ -207,13 +218,23 @@ print_urls() {
 }
 
 do_install() {
-  local mode="$1" port user pass setlogin=1 def_port
+  local mode="$1" port files user pass setlogin=1 def_port def_files
   def_port="${PIMON_PORT:-$(current_port)}"; def_port="${def_port:-8420}"
   while :; do
     ask port "Port to serve PiMon on" "$def_port"
     [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || { warn "invalid port"; [ "${PIMON_YES:-}" = 1 ] && exit 1; continue; }
     if port_busy "$port"; then warn "port $port is already in use"; [ "${PIMON_YES:-}" = 1 ] && exit 1; def_port=""; continue; fi
     break
+  done
+
+  def_files="${PIMON_FILES:-$(current_files)}"; def_files="${def_files:-$(default_files)}"
+  say "${D}The Files page lets anyone who can open PiMon read files under this folder ('off' disables it).${N}"
+  while :; do
+    ask files "Folder the Files page can browse" "$def_files"
+    files="${files%/}"; files="${files:-/}"
+    if [ "$files" = off ] || { [[ "$files" =~ ^/[^[:space:]]*$ ]] && [ -d "$files" ]; }; then break; fi
+    warn "use an existing absolute folder without spaces, or 'off'"
+    [ "${PIMON_YES:-}" = 1 ] && exit 1
   done
 
   local olduser=""
@@ -243,7 +264,7 @@ do_install() {
     ok "Login saved for $user"
   fi
   unset pass PIMON_PASS
-  write_unit "$port"
+  write_unit "$port" "$files"
   systemctl daemon-reload
   systemctl enable --quiet pimon
   if [ "$was_active" = 1 ]; then systemctl restart pimon; else systemctl start pimon; fi

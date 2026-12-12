@@ -34,6 +34,7 @@ func main() {
 	listen := flag.String("listen", ":8420", "listen address")
 	stateDir := flag.String("state", "/var/lib/pimon", "state directory (config.json, settings.json)")
 	mock := flag.Bool("mock", false, "serve generated mock data (UI development)")
+	filesRoot := flag.String("files", "/", `root of the read-only file browser ("off" disables it)`)
 	flag.Usage = usage
 	flag.Parse()
 	log.SetFlags(0)
@@ -59,7 +60,7 @@ func main() {
 	} else {
 		prov = newRealProvider()
 	}
-	srv, err := newServer(cfg, *stateDir, prov, *mock)
+	srv, err := newServer(cfg, *stateDir, prov, *mock, *filesRoot)
 	if err != nil {
 		log.Fatal(err)
 	}

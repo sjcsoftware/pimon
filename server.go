@@ -51,11 +51,12 @@ type Server struct {
 	assets   map[string]*asset
 	setMu    sync.Mutex
 	settings Settings
+	files    *fileBrowser
 }
 
-func newServer(cfg *Config, stateDir string, prov Provider, mock bool) (*Server, error) {
+func newServer(cfg *Config, stateDir string, prov Provider, mock bool, filesRoot string) (*Server, error) {
 	s := &Server{cfg: cfg, stateDir: stateDir, prov: prov, mock: mock, lim: limiter{hits: map[string][]time.Time{}},
-		hist: newHistory(180), settings: defaultSettings}
+		hist: newHistory(180), settings: defaultSettings, files: newFileBrowser(filesRoot, stateDir)}
 	s.loadSettings()
 	s.topics = map[string]*topic{
 		"system": newTopic("system", time.Second, func() (any, error) {
@@ -124,6 +125,12 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /api/stream", s.auth(s.handleStream))
 	mux.HandleFunc("POST /api/docker/action", s.auth(s.mutating(s.handleDockerAction)))
 	mux.HandleFunc("POST /api/systemd/action", s.auth(s.mutating(s.handleSystemdAction)))
+	if b := s.files; b != nil {
+		mux.HandleFunc("GET /api/files/list", s.filesAuth(b.handleList))
+		mux.HandleFunc("GET /api/files/stat", s.filesAuth(b.handleStat))
+		mux.HandleFunc("GET /api/files/raw", s.filesAuth(b.handleRaw))
+		mux.HandleFunc("GET /api/files/archive", s.filesAuth(b.handleArchive))
+	}
 	mux.HandleFunc("GET /", s.handleStatic)
 	return s.gate(mux)
 }
@@ -158,6 +165,47 @@ func (s *Server) auth(h http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// filesAuth is auth plus a Host check. LAN clients are trusted by IP alone,
+// so a DNS-rebinding page opened by someone on the LAN could otherwise read
+// files through their browser. Rebinding needs a public hostname, so
+// IP-trusted requests must address PiMon by IP or a local name; anything
+// else needs a session.
+func (s *Server) filesAuth(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.filesAllowed(r) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "Open PiMon by IP address or local hostname to browse files"})
+			return
+		}
+		h(w, r)
+	}
+}
+
+func (s *Server) filesAllowed(r *http.Request) bool {
+	return s.validSession(r) || (s.classify(r) == netLAN && localHost(r.Host))
+}
+
+func localHost(host string) bool {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.TrimSuffix(strings.ToLower(strings.Trim(host, "[]")), ".")
+	if host == "" {
+		return false
+	}
+	if net.ParseIP(host) != nil || !strings.Contains(host, ".") {
+		return true
+	}
+	if hn, err := os.Hostname(); err == nil && strings.EqualFold(host, hn) {
+		return true
+	}
+	for _, suf := range []string{".local", ".lan", ".home", ".home.arpa", ".internal", ".localdomain", ".localhost", ".ts.net"} {
+		if strings.HasSuffix(host, suf) {
+			return true
+		}
+	}
+	return false
+}
+
 // mutating requires a custom header, which browsers cannot send cross-origin
 // without a CORS preflight (that we never grant) - this blocks CSRF.
 func (s *Server) mutating(h http.HandlerFunc) http.HandlerFunc {
@@ -188,6 +236,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		"authRequired": c == netTailscale,
 		"authed":       s.authed(r),
 		"mock":         s.mock,
+		"files":        s.files != nil && (c != netLAN || s.filesAllowed(r)),
 		"version":      version,
 	})
 }
