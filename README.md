@@ -19,7 +19,13 @@ The installer is interactive. It asks for:
 
 It then downloads the latest release binary for your CPU and sets up a `pimon` systemd service that starts on boot. When it finishes, it prints the LAN and Tailscale URLs. If no release binary is available, the installer builds PiMon from source; if Go isn't installed, it downloads a temporary Go toolchain for the build.
 
-Run the same command again to **update**, **change the port or login**, or **uninstall**. To uninstall directly:
+To update to the latest release later, run:
+
+```sh
+sudo pimon update          # or: pimon update -check
+```
+
+Run the install command again to **change the port, Files folder or login**, or to **uninstall**. To uninstall directly:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/sjcsoftware/pimon/main/install.sh | sudo bash -s -- --uninstall
@@ -48,13 +54,16 @@ curl -fsSL https://raw.githubusercontent.com/sjcsoftware/pimon/main/install.sh \
   - Disks: usage, temperature and read/write.
   - A discrete GPU (NVIDIA or AMD) appears only when one is present.
 - **Tailscale**: every machine in your tailnet, including online status, IPs, OS, direct vs. relayed connection and traffic.
-- **Files**: a read-only browser for the Pi's filesystem. Each entry has a menu to **view**, **download** (folders download as a `.zip`), **copy** or **share** it. Previews open beside the list, or as a bottom sheet on phones:
+- **Files**: a browser for the Pi's filesystem. Each entry has a menu to **view**, **download** (folders download as a `.zip`), **copy**, **share** or **pin** it. Previews open beside the list, or as a bottom sheet on phones:
   - images, video, audio, PDF and fonts, using the browser's own decoders
   - Markdown (rendered), CSV/TSV tables, pretty-printed JSON and any text file with line numbers
   - the contents of zip and tar(.gz/.bz2) archives
   - a hex dump for other binary files
 
-  There is no upload, rename or delete. Copying puts text or images on the clipboard; for other files it copies the path. Copying images and the system share sheet need HTTPS (or localhost), so over plain HTTP PiMon copies a link instead.
+  - **Copy files to the Pi** by dragging files or whole folders from your computer onto the list (or onto a folder row), or with the Upload button. A progress panel shows the speed, percentage and time left while copying. Existing files are never overwritten: a copy is saved as `name (1).ext` instead.
+  - **Pinned** files and folders sit in a box above the list. Click a pinned folder to open it, or a pinned file to preview it. Pins are saved on the Pi, so every device sees them.
+
+  There is no rename or delete. Copying puts text or images on the clipboard; for other files it copies the path. Copying images and the system share sheet need HTTPS (see [HTTPS](#https)).
 - **Themes**: pick your own accent and background colors under Settings. The UI is flat with no gradients and works on phones.
 
 | System | Docker | Mobile |
@@ -80,9 +89,20 @@ sudo systemctl restart pimon
 
 The Files page shows only one folder. The installer asks which one, and defaults to the home folder of the user who ran it. Anyone who can open PiMon can read everything inside that folder as root, except PiMon's own `config.json`. To change the folder, or to turn Files off, re-run the installer, or edit `-files /path` (or `-files off`) in `ExecStart` in `/etc/systemd/system/pimon.service`. Without the flag, PiMon shows the whole filesystem.
 
+Files can be copied *into* that folder, but never into hidden (dot) folders such as `~/.ssh` or as hidden files. Uploads are off when the folder is `/`, and you can turn them off entirely with `-upload=false`.
+
 On the LAN, Files only answers when PiMon is opened by IP address or a local name (`localhost`, `pi`, `*.local`, `*.lan`, `*.ts.net`, …). Through any other domain, Files is hidden unless the visitor is logged in. This blocks DNS-rebinding attacks.
 
-Sessions use signed HttpOnly cookies. Logins are rate-limited per IP, and every state-changing request needs a custom header (CSRF protection).
+Sessions use signed HttpOnly cookies (Secure over HTTPS). Logins are rate-limited per IP, and every state-changing request needs a custom header (CSRF protection).
+
+## HTTPS
+
+PiMon serves HTTP and HTTPS on the same port; it detects which one each connection speaks.
+
+- **Over Tailscale**, open `https://<machine>.<tailnet>.ts.net:8420`. PiMon fetches a real certificate from tailscaled, so browsers trust it. This needs [HTTPS enabled](https://tailscale.com/kb/1153/enabling-https) for your tailnet. Plain-HTTP requests to that name are redirected to HTTPS.
+- **On the LAN**, open `https://<pi-ip>:8420`. This uses a self-signed certificate stored in `/var/lib/pimon`, so the browser warns once until you accept it. Plain `http://` keeps working.
+
+Pass `-tls off` to serve plain HTTP only.
 
 ## Low overhead by design
 
@@ -100,7 +120,7 @@ Sessions use signed HttpOnly cookies. Logins are rate-limited per IP, and every 
 | Files | read on demand; previews are decoded by the browser, text previews fetch only the first 256 KB |
 
 - **Vanilla JS front end**, about 40 KB gzipped, including the real logos. Charts are drawn on `<canvas>`, and the DOM is patched in place rather than re-rendered.
-- **Hardened service**: a read-only filesystem except `/var/lib/pimon`, lowered CPU weight, and a 128 MB memory cap. It typically uses about 15 MB of RAM.
+- **Hardened service**: a read-only filesystem except `/var/lib/pimon` and the Files folder, lowered CPU weight, and a 128 MB memory cap. It typically uses about 15 MB of RAM.
 
 ## Development
 
@@ -110,6 +130,6 @@ make build     # ./pimon
 make release   # cross-compile linux arm64 / amd64 / armv7 into dist/
 ```
 
-Run `./pimon -h` for the flags (`-listen`, `-state`, `-files`, `-mock`). Pushing a `v*` tag builds release binaries with GitHub Actions, and those are the binaries the installer downloads.
+Run `./pimon -h` for the flags (`-listen`, `-state`, `-files`, `-upload`, `-tls`, `-mock`). Pushing a `v*` tag builds release binaries with GitHub Actions, and those are the binaries the installer downloads.
 
 The logos come from [Simple Icons](https://simpleicons.org) (CC0) and the [systemd brand assets](https://brand.systemd.io). All trademarks belong to their respective owners.

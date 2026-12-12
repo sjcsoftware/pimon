@@ -26,8 +26,9 @@ import (
 	"time"
 )
 
-// Read-only file browser. There are deliberately no endpoints that create,
-// modify, move or delete anything.
+// File browser. Browsing is read-only; the only write is adding new files
+// (upload.go). There are deliberately no endpoints that modify, move or
+// delete anything.
 
 const (
 	maxDirEntries     = 10000
@@ -42,12 +43,17 @@ var blockedFiles = map[string]bool{"/proc/kmsg": true, "/proc/kcore": true, "/pr
 var pseudoRoots = []string{"/proc", "/sys", "/dev", "/run"}
 
 type fileBrowser struct {
-	root   string // real path that "/" maps to
-	secret string // PiMon's own config.json (holds the session secret)
-	ids    idNames
+	root     string // real path that "/" maps to
+	secret   string // PiMon's own config.json (holds the session secret)
+	stateDir string
+	upload   bool
+	ids      idNames
+	pinMu    sync.Mutex
 }
 
-func newFileBrowser(root, stateDir string) *fileBrowser {
+// newFileBrowser returns nil when root is "off". Uploads are never allowed
+// when the root is the whole filesystem.
+func newFileBrowser(root, stateDir string, upload bool) *fileBrowser {
 	if root == "" || root == "off" {
 		return nil
 	}
@@ -62,7 +68,7 @@ func newFileBrowser(root, stateDir string) *fileBrowser {
 	if s, err := filepath.EvalSymlinks(sec); err == nil {
 		sec = s
 	}
-	return &fileBrowser{root: r, secret: sec}
+	return &fileBrowser{root: r, secret: sec, stateDir: stateDir, upload: upload && r != "/"}
 }
 
 var errDenied = errors.New("access denied")

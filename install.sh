@@ -154,6 +154,10 @@ get_binary() {
 
 # ---------------------------------------------------------------- service
 write_unit() {
+  # The Files folder is writable so files can be copied in from the browser
+  # (never when it is / or off). "-" keeps the unit starting if it disappears.
+  local rw="$STATE"
+  case "$2" in off|/) ;; *) rw="$rw -$2" ;; esac
   cat >"$UNIT" <<EOF
 [Unit]
 Description=PiMon system monitor
@@ -167,12 +171,13 @@ ExecStart=$BIN -listen :$1 -state $STATE -files $2
 Restart=on-failure
 RestartSec=3
 # Root is needed to read container cgroups/netns and to start/stop units and
-# containers; the filesystem is otherwise read-only to PiMon.
+# containers; the filesystem is otherwise read-only to PiMon (apart from its
+# state and the Files folder).
 User=root
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=$STATE
+ReadWritePaths=$rw
 PrivateTmp=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes

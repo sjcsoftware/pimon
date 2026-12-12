@@ -228,6 +228,7 @@ function shell() {
       <a class="brand" href="/">${logo('raspberrypi')}<span>PiMon</span></a>
       ${NAV.filter(([p]) => p !== '/files' || S.me?.files !== false).map(([p, n, i]) => `<a href="${p}" data-nav="${p}">${i}<span>${n}</span></a>`).join('')}
       <div class="grow"></div>
+      <div class="xfer hidden" id="xfer"></div>
       <a href="/settings" data-nav="/settings">${ic('i-gear', 'i nav-ic')}<span>Settings</span></a>
       <div class="nav-host" id="navhost"></div>
     </nav>
@@ -819,11 +820,14 @@ function fileDownload(p, e) {
   document.body.appendChild(a); a.click(); a.remove();
   toast(e.kind === 'd' ? `Zipping ${e.name || '/'}…` : `Downloading ${e.name}`);
 }
+const httpsURL = () => 'https://' + location.host + location.pathname + location.search;
 const fileLink = (p, e) => location.origin + '/files?p=' + encodeURIComponent(e.kind === 'd' ? p : pdir(p)) + (e.kind === 'd' ? '' : '&f=' + encodeURIComponent(e.name));
 async function fileShare(p, e) {
   const link = fileLink(p, e);
   if (!navigator.share) {
-    if (await copyText(link)) toast(window.isSecureContext ? 'Sharing is not supported here · link copied' : 'Sharing needs HTTPS · link copied');
+    const copied = await copyText(link);
+    if (!window.isSecureContext && S.me?.https) return toast(`Sharing needs HTTPS${copied ? ' · link copied' : ''}`, false, { label: 'Open HTTPS', fn: () => { location.href = httpsURL(); } });
+    if (copied) toast(window.isSecureContext ? 'Sharing is not supported here · link copied' : 'Sharing needs HTTPS · link copied');
     else toast('Sharing is not supported by this browser', true);
     return;
   }
@@ -1014,21 +1018,172 @@ async function renderPreview(body, p, e, info, signal) {
   body.innerHTML = codeView(t) + trunc;
 }
 
+// ----- copying files to the Pi -----
+const UP = { jobs: [], i: 0, total: 0, done: 0, cur: 0, ok: 0, nfiles: 0, failed: [], skipped: 0, xhr: null, samples: [], running: false, cancel: false, hideT: 0, raf: 0, name: '', dest: '' };
+const isFileDrag = ev => [...(ev.dataTransfer?.types || [])].includes('Files');
+// Never let a stray drop make the browser navigate away to the file.
+window.addEventListener('dragover', ev => { if (isFileDrag(ev)) ev.preventDefault(); });
+window.addEventListener('drop', ev => { if (isFileDrag(ev)) ev.preventDefault(); });
+window.addEventListener('beforeunload', ev => { if (UP.running) { ev.preventDefault(); ev.returnValue = ''; } });
+
+// collectDrop turns dropped files and folders into upload jobs. It must be
+// called synchronously from the drop handler: DataTransfer is emptied after.
+async function collectDrop(dt) {
+  const out = [];
+  let skipped = 0;
+  const roots = [...(dt.items || [])].filter(i => i.kind === 'file').map(i => i.webkitGetAsEntry?.()).filter(Boolean);
+  if (!roots.length) {
+    for (const f of dt.files || []) f.name.startsWith('.') ? skipped++ : out.push({ rel: f.name, file: f, size: f.size });
+    return { list: out, skipped };
+  }
+  const fileOf = en => new Promise((res, rej) => en.file(res, rej));
+  const kids = async en => {
+    const r = en.createReader(), all = [];
+    for (;;) { const b = await new Promise((res, rej) => r.readEntries(res, rej)); if (!b.length) return all; all.push(...b); }
+  };
+  const walk = async (en, pre) => {
+    if (en.name.startsWith('.')) { skipped++; return; }
+    const rel = pre + en.name;
+    if (en.isFile) { try { const f = await fileOf(en); out.push({ rel, file: f, size: f.size }); } catch (e) { skipped++; } return; }
+    const ks = await kids(en).catch(() => []);
+    if (!ks.length) out.push({ rel, mkdir: true, size: 0 });
+    for (const k of ks) await walk(k, rel + '/');
+  };
+  for (const en of roots) await walk(en, '');
+  return { list: out, skipped };
+}
+
+function upEnqueue(dir, list, skipped = 0) {
+  if (!list.length) return toast(skipped ? `Nothing to copy · ${skipped} hidden item${skipped === 1 ? '' : 's'} skipped` : 'Nothing to copy', true);
+  if (!UP.running) Object.assign(UP, { jobs: [], i: 0, total: 0, done: 0, cur: 0, ok: 0, nfiles: 0, failed: [], skipped: 0, samples: [], cancel: false, dest: dir });
+  clearTimeout(UP.hideT);
+  for (const j of list) { j.dir = dir; UP.jobs.push(j); UP.total += j.size; if (!j.mkdir) UP.nfiles++; }
+  UP.skipped += skipped;
+  if (UP.dest !== dir) UP.dest = '';
+  if (!UP.running) upRun();
+  upDraw();
+}
+
+function upSend(j) {
+  return new Promise((res, rej) => {
+    const q = new URLSearchParams({ dir: j.dir, path: j.rel });
+    if (j.mkdir) q.set('mkdir', '1'); else if (j.file.lastModified) q.set('mtime', j.file.lastModified);
+    const x = UP.xhr = new XMLHttpRequest();
+    x.open('PUT', '/api/files/upload?' + q);
+    x.setRequestHeader('X-PiMon', '1');
+    x.setRequestHeader('Content-Type', 'application/octet-stream');
+    x.upload.onprogress = ev => { UP.cur = ev.loaded; upSample(); upDraw(); };
+    x.onload = () => {
+      let r = {}; try { r = JSON.parse(x.responseText); } catch (e) {}
+      if (x.status < 300) return res(r);
+      const err = new Error(r.error || x.statusText || 'Failed');
+      err.fatal = x.status === 401 || x.status === 507 || (x.status === 403 && !/hidden/i.test(err.message));
+      rej(err);
+    };
+    x.onerror = () => rej(Object.assign(new Error('Network error'), { fatal: true }));
+    x.onabort = () => rej(Object.assign(new Error('Cancelled'), { name: 'AbortError' }));
+    x.send(j.mkdir ? null : j.file);
+  });
+}
+
+async function upRun() {
+  UP.running = true;
+  while (UP.i < UP.jobs.length && !UP.cancel) {
+    const j = UP.jobs[UP.i++];
+    UP.name = j.rel; UP.cur = 0; upDraw();
+    try { await upSend(j); if (!j.mkdir) UP.ok++; }
+    catch (err) {
+      if (err.name === 'AbortError') break;
+      UP.failed.push(`${j.rel}: ${err.message}`);
+      if (err.fatal) break;
+    }
+    UP.done += j.size; UP.cur = 0; upSample();
+  }
+  UP.running = false; UP.xhr = null;
+  upDraw();
+  window.dispatchEvent(new CustomEvent('pimon:copied'));
+  if (UP.failed.length) toast(UP.failed[0] + (UP.failed.length > 1 ? ` (+${UP.failed.length - 1} more)` : ''), true);
+  UP.hideT = setTimeout(() => $('#xfer')?.classList.add('hidden'), UP.failed.length || UP.cancel ? 8000 : 4000);
+}
+
+function upSample() {
+  const now = performance.now(), s = UP.samples;
+  s.push([now, UP.done + UP.cur]);
+  while (s.length > 2 && now - s[0][0] > 4000) s.shift();
+}
+function upSpeed() {
+  const s = UP.samples; if (s.length < 2) return 0;
+  const [t0, b0] = s[0], [t1, b1] = s[s.length - 1];
+  return t1 - t0 > 300 ? ((b1 - b0) / (t1 - t0)) * 1000 : 0;
+}
+
+function upDraw() {
+  if (UP.raf) return;
+  UP.raf = requestAnimationFrame(() => {
+    UP.raf = 0;
+    const el = $('#xfer'); if (!el) return;
+    el.classList.remove('hidden');
+    const sofar = UP.done + UP.cur, p = UP.total ? (sofar / UP.total) * 100 : (UP.i / Math.max(1, UP.jobs.length)) * 100;
+    const nf = UP.nfiles, plural = n => `${n} file${n === 1 ? '' : 's'}`;
+    const where = UP.dest ? ` to ${UP.dest}` : '';
+    if (UP.running) {
+      const sp = upSpeed(), left = sp > 0 ? Math.ceil((UP.total - sofar) / sp) : 0;
+      const fileNo = Math.min(UP.jobs.slice(0, UP.i).filter(j => !j.mkdir).length, nf);
+      el.className = 'xfer';
+      setHTML(el, `<div class="xf-h">${ic('i-upload')}<b>Copying to this Pi</b><button class="btn icon ghost" data-x title="Cancel">${ic('i-x')}</button></div>
+        <div class="xf-n" title="${esc(UP.name)}">${esc(UP.name)}</div>
+        <div class="bar"><i style="width:${p.toFixed(1)}%"></i></div>
+        <div class="xf-s"><span>${fmtBytes(sofar)} of ${fmtBytes(UP.total)}</span><span>${sp ? fmtRate(sp) : '…'}</span></div>
+        <div class="xf-s"><span>${nf > 1 ? `File ${fileNo} of ${nf}` : Math.round(p) + '%'}</span><span>${sp ? (left ? fmtDur(left) + ' left' : 'almost done') : ''}</span></div>`);
+    } else {
+      const bad = UP.failed.length, cls = bad ? 'bad' : UP.cancel ? 'warn' : 'ok';
+      el.className = 'xfer ' + cls;
+      const head = UP.cancel ? 'Cancelled' : bad && !UP.ok ? 'Copy failed' : 'Copied ' + plural(UP.ok);
+      const sub = [UP.cancel ? `${plural(UP.ok)} copied` : '', bad ? `${bad} failed` : '', UP.skipped ? `${UP.skipped} hidden skipped` : ''].filter(Boolean).join(' · ');
+      setHTML(el, `<div class="xf-h">${ic(bad || UP.cancel ? 'i-x' : 'i-check')}<b>${esc(head)}</b><button class="btn icon ghost" data-x title="Close">${ic('i-x')}</button></div>
+        <div class="xf-n" title="${esc(UP.dest)}">${esc(where ? UP.dest : fmtBytes(UP.done))}</div>${sub ? `<div class="xf-s"><span>${esc(sub)}</span></div>` : ''}`);
+    }
+  });
+}
+document.addEventListener('click', ev => {
+  if (!ev.target.closest('#xfer [data-x]')) return;
+  if (UP.running) { UP.cancel = true; UP.xhr?.abort(); }
+  else $('#xfer').classList.add('hidden');
+});
+
+// ----- pins (stored on the server, shared by every device) -----
+let PINS = null;
+const isPinned = p => !!PINS?.some(x => x.path === p);
+async function loadPins() { try { PINS = (await api('GET', '/api/files/pins')).pins || []; } catch (e) { PINS = PINS || []; } return PINS; }
+async function togglePin(p) {
+  const was = isPinned(p);
+  const paths = (PINS || []).map(x => x.path).filter(x => x !== p);
+  if (!was) paths.push(p);
+  try { PINS = (await api('PUT', '/api/files/pins', { pins: paths })).pins; toast(`${was ? 'Unpinned' : 'Pinned'} ${p === '/' ? '/' : p.slice(p.lastIndexOf('/') + 1)}`); }
+  catch (err) { toast(err.message, true); }
+  window.dispatchEvent(new CustomEvent('pimon:pins'));
+}
+
 PAGES['/files'] = view => {
   const st = { dir: '/', ents: [], q: '', hidden: localStorage.getItem('pimon.hidden') === '1', sort: 'name', desc: false, sel: null, ctl: null, req: 0 };
   view.innerHTML = `
-  <div class="head"><div><h1>${ic('i-folder')}Files</h1><div class="sub" id="f-sub">Read-only view of this machine's filesystem</div></div>
+  <div class="head"><div><h1>${ic('i-folder')}Files</h1><div class="sub" id="f-sub">This machine's files</div></div>
     <div class="toolbar">
+      ${S.me?.upload ? `<button class="btn" id="f-up" title="Copy files from this device into the current folder (or drag them onto the list)">${ic('i-upload')}<span>Upload</span></button><input type="file" id="f-upin" multiple hidden>` : ''}
       <button class="btn tog${st.hidden ? ' on' : ''}" id="f-hid" title="Show files starting with a dot">${ic('i-eye')}<span>Hidden</span></button>
       <label class="search">${ic('i-search')}<input id="f-q" placeholder="Filter, or type /path" autocomplete="off" spellcheck="false"></label>
     </div></div>
   <div class="fx">
+    <div class="fx-col">
+    <div class="card fx-pins hidden" id="f-pins"></div>
     <div class="card fx-list">
+      <div class="fx-drop" id="f-drop"></div>
       <div class="crumbs" id="f-crumbs"></div>
       <div class="tscroll"><table class="t ft"><thead><tr>
         <th class="sort" data-s="name">Name</th><th class="sort num" data-s="size">Size</th><th class="sort num hide-sm" data-s="mtime">Modified</th><th class="hide-sm">Mode</th><th></th>
       </tr></thead><tbody id="f-rows"></tbody></table></div>
       <div class="empty hidden" id="f-empty"></div>
+    </div>
     </div>
     <div class="card fx-prev idle" id="f-prev"></div>
   </div>`;
@@ -1039,7 +1194,20 @@ PAGES['/files'] = view => {
     prev.innerHTML = `<div class="ph">${ic('i-eye')}<div>Select a file to preview it here</div></div>`;
     markSel();
   };
-  const markSel = () => $('#f-rows').querySelectorAll('tr').forEach(tr => tr.classList.toggle('sel', st.sel != null && tr.dataset.n === st.sel));
+  const markSel = () => {
+    $('#f-rows').querySelectorAll('tr').forEach(tr => tr.classList.toggle('sel', st.sel != null && pjoin(st.dir, tr.dataset.n) === st.sel));
+    $('#f-pins').querySelectorAll('.pin').forEach(el => { const x = PINS?.[el.dataset.i]; el.classList.toggle('on', !!x && (x.path === st.sel || (x.entry?.kind === 'd' && x.path === st.dir))); });
+  };
+  const renderPins = () => {
+    const box = $('#f-pins'), ps = PINS || [];
+    box.classList.toggle('hidden', !ps.length);
+    if (!ps.length) { box.innerHTML = ''; return; }
+    box.innerHTML = `<div class="card-h"><h2>${ic('i-pin')}Pinned</h2><span class="right">${ps.length}</span></div><div class="pins">${ps.map((x, i) => {
+      const e = x.entry || { name: x.path.slice(x.path.lastIndexOf('/') + 1) || '/', kind: 'f' };
+      return `<div class="pin${x.missing ? ' miss' : ''}" data-i="${i}"><button class="pin-b" data-i="${i}" title="${esc(x.path)}${x.missing ? ' (missing)' : ''}">${x.entry ? ficon(e) : ic('i-file')}<span><b>${esc(e.name)}</b><small>${esc(x.missing ? 'missing' : pdir(x.path))}</small></span></button><button class="btn icon ghost pin-x" data-u="${i}" title="Unpin">${ic('i-x')}</button></div>`;
+    }).join('')}</div>`;
+    markSel();
+  };
   const visible = () => {
     const q = st.q.startsWith('/') ? '' : st.q.toLowerCase();
     let es = st.ents.filter(e => (st.hidden || !e.name.startsWith('.')) && (!q || e.name.toLowerCase().includes(q)));
@@ -1094,20 +1262,20 @@ PAGES['/files'] = view => {
     }
   };
   const full = e => pjoin(st.dir, e.name);
-  const preview = async e => {
+  const pinBtn = p => `${ic('i-pin')}<span>${isPinned(p) ? 'Unpin' : 'Pin'}</span>`;
+  const preview = async (e, p = full(e)) => {
     st.ctl?.abort();
     const ctl = st.ctl = new AbortController();
-    st.sel = e.name; markSel();
-    const p = full(e);
+    st.sel = p; markSel();
     prev.classList.remove('idle');
     prev.innerHTML = `<div class="pv-h"><div class="ico">${ficon(e)}</div><div class="t"><b title="${esc(e.name)}">${esc(e.name)}</b><span>${e.kind === 'f' ? fmtBytes(e.size) : e.kind === 'd' ? 'Folder' : 'Special file'}${e.link != null ? ' · symlink' : ''}</span></div>
         <button class="btn icon ghost fx-close" title="Close">${ic('i-x')}</button></div>
-      <div class="pv-acts">${e.kind !== 'o' ? `<button class="btn" data-a="dl">${ic('i-download')}<span>Download${e.kind === 'd' ? ' .zip' : ''}</span></button>` : ''}<button class="btn" data-a="cp">${ic('i-copy')}<span>Copy</span></button><button class="btn" data-a="sh">${ic('i-share')}<span>Share</span></button></div>
+      <div class="pv-acts">${e.kind !== 'o' ? `<button class="btn" data-a="dl">${ic('i-download')}<span>Download${e.kind === 'd' ? ' .zip' : ''}</span></button>` : ''}<button class="btn" data-a="cp">${ic('i-copy')}<span>Copy</span></button><button class="btn" data-a="sh">${ic('i-share')}<span>Share</span></button><button class="btn" data-a="pin" id="f-pinb">${pinBtn(p)}</button></div>
       <dl class="kv pv-meta" id="f-meta"><dt>Path</dt><dd class="mono" title="${esc(p)}">${esc(p)}</dd></dl>
       <div class="pv-body" id="f-pv"><div class="empty">Loading…</div></div>`;
     prev.scrollTop = 0;
     prev.querySelector('.fx-close').onclick = placeholder;
-    prev.querySelector('.pv-acts').onclick = ev => { const b = ev.target.closest('button'); if (b) act(b.dataset.a, e); };
+    prev.querySelector('.pv-acts').onclick = ev => { const b = ev.target.closest('button'); if (b) act(b.dataset.a, e, p); };
     let info = {};
     try {
       info = await api('GET', '/api/files/stat?path=' + encodeURIComponent(p));
@@ -1125,9 +1293,9 @@ PAGES['/files'] = view => {
     const op = body.querySelector('[data-open]');
     if (op) op.onclick = () => load(p, true);
   };
-  const act = (a, e) => {
-    const p = full(e);
-    if (a === 'view') return preview(e);
+  const act = (a, e, p = full(e)) => {
+    if (a === 'view') return preview(e, p);
+    if (a === 'pin') return togglePin(p);
     if (a === 'dl') return fileDownload(p, e);
     if (a === 'cp') return fileCopy(p, e);
     if (a === 'sh') return fileShare(p, e);
@@ -1139,7 +1307,8 @@ PAGES['/files'] = view => {
     if (mb) {
       const items = [['view', 'i-eye', 'View', () => act('view', e)]];
       if (e.kind !== 'o') items.push(['dl', 'i-download', e.kind === 'd' ? 'Download as .zip' : 'Download', () => act('dl', e)]);
-      items.push(['cp', 'i-copy', e.kind === 'f' ? 'Copy' : 'Copy path', () => act('cp', e)], ['sh', 'i-share', 'Share', () => act('sh', e)]);
+      items.push(['cp', 'i-copy', e.kind === 'f' ? 'Copy' : 'Copy path', () => act('cp', e)], ['sh', 'i-share', 'Share', () => act('sh', e)],
+        ['pin', 'i-pin', isPinned(full(e)) ? 'Unpin' : 'Pin', () => act('pin', e)]);
       return openMenu(mb, e.name, items);
     }
     if (e.kind === 'd') load(full(e), true); else preview(e);
@@ -1159,12 +1328,74 @@ PAGES['/files'] = view => {
       if (j.entry?.kind === 'd') load(p, true); else load(pdir(p), true, p.slice(p.lastIndexOf('/') + 1));
     }).catch(err => toast(`${p}: ${err.message}`, true));
   };
+  $('#f-pins').onclick = ev => {
+    const u = ev.target.closest('[data-u]');
+    if (u) return togglePin(PINS[u.dataset.u].path);
+    const b = ev.target.closest('.pin-b'); if (!b) return;
+    const x = PINS[b.dataset.i]; if (!x) return;
+    if (x.missing) return toast(`${x.path} no longer exists`, true);
+    if (x.entry.kind === 'd') load(x.path, true); else preview(x.entry, x.path);
+  };
+  const onPins = () => {
+    renderPins();
+    const pb = $('#f-pinb'); if (pb && st.sel != null) pb.innerHTML = pinBtn(st.sel);
+  };
+  const refresh = async () => {
+    const dir = st.dir;
+    try { const j = await api('GET', '/api/files/list?path=' + encodeURIComponent(dir)); if (dir === st.dir) { st.ents = j.entries || []; st.truncated = j.truncated; render(); } } catch (e) {}
+    await loadPins(); renderPins();
+  };
+  window.addEventListener('pimon:pins', onPins);
+  window.addEventListener('pimon:copied', refresh);
+
+  // drag files/folders from this device onto the list (or onto a folder row)
+  const card = view.querySelector('.fx-list'), drop = $('#f-drop');
+  let dropDir = null, dropT = 0;
+  const dropOff = () => { card.classList.remove('drop'); card.querySelector('tr.dropin')?.classList.remove('dropin'); dropDir = null; };
+  card.addEventListener('dragover', ev => {
+    if (!isFileDrag(ev)) return;
+    ev.preventDefault();
+    ev.dataTransfer.dropEffect = S.me?.upload ? 'copy' : 'none';
+    const tr = ev.target.closest('#f-rows tr'), e = tr && st.ents.find(x => x.name === tr.dataset.n);
+    const into = e && e.kind === 'd' && !e.name.startsWith('.') ? full(e) : st.dir;
+    if (into !== dropDir || !card.classList.contains('drop')) {
+      card.querySelector('tr.dropin')?.classList.remove('dropin');
+      if (into !== st.dir) tr.classList.add('dropin');
+      dropDir = into; card.classList.add('drop');
+      drop.innerHTML = S.me?.upload ? `${ic('i-upload')}<div>Drop to copy into <b>${esc(into)}</b></div>` : `${ic('i-x')}<div>Copying files to this machine is disabled</div>`;
+    }
+    clearTimeout(dropT); dropT = setTimeout(dropOff, 200);
+  });
+  card.addEventListener('drop', ev => {
+    if (!isFileDrag(ev)) return;
+    ev.preventDefault();
+    const into = dropDir || st.dir;
+    clearTimeout(dropT); dropOff();
+    if (!S.me?.upload) return toast('Copying files to this machine is disabled', true);
+    collectDrop(ev.dataTransfer).then(r => upEnqueue(into, r.list, r.skipped)).catch(err => toast(err.message, true));
+  });
+  if (S.me?.upload) {
+    $('#f-up').onclick = () => $('#f-upin').click();
+    $('#f-upin').onchange = ev => {
+      const fs = [...ev.target.files].map(f => ({ rel: f.name, file: f, size: f.size }));
+      ev.target.value = '';
+      upEnqueue(st.dir, fs);
+    };
+  }
+
   const onKey = ev => { if (ev.key === 'Escape' && !menuEl && st.sel != null) placeholder(); };
   document.addEventListener('keydown', onKey);
   const qs = new URLSearchParams(location.search);
   placeholder();
+  renderPins();
+  loadPins().then(renderPins);
   load(qs.get('p') || '/', false, qs.get('f'));
-  return { topics: [], leave() { st.ctl?.abort(); document.removeEventListener('keydown', onKey); } };
+  return { topics: [], leave() {
+    st.ctl?.abort(); clearTimeout(dropT);
+    document.removeEventListener('keydown', onKey);
+    window.removeEventListener('pimon:pins', onPins);
+    window.removeEventListener('pimon:copied', refresh);
+  } };
 };
 
 // ---------- settings ----------

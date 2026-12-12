@@ -52,11 +52,12 @@ type Server struct {
 	setMu    sync.Mutex
 	settings Settings
 	files    *fileBrowser
+	tls      *tlsManager // nil when HTTPS is off
 }
 
-func newServer(cfg *Config, stateDir string, prov Provider, mock bool, filesRoot string) (*Server, error) {
+func newServer(cfg *Config, stateDir string, prov Provider, mock bool, filesRoot string, upload bool, tlsm *tlsManager) (*Server, error) {
 	s := &Server{cfg: cfg, stateDir: stateDir, prov: prov, mock: mock, lim: limiter{hits: map[string][]time.Time{}},
-		hist: newHistory(180), settings: defaultSettings, files: newFileBrowser(filesRoot, stateDir)}
+		hist: newHistory(180), settings: defaultSettings, files: newFileBrowser(filesRoot, stateDir, upload), tls: tlsm}
 	s.loadSettings()
 	s.topics = map[string]*topic{
 		"system": newTopic("system", time.Second, func() (any, error) {
@@ -130,6 +131,9 @@ func (s *Server) routes() http.Handler {
 		mux.HandleFunc("GET /api/files/stat", s.filesAuth(b.handleStat))
 		mux.HandleFunc("GET /api/files/raw", s.filesAuth(b.handleRaw))
 		mux.HandleFunc("GET /api/files/archive", s.filesAuth(b.handleArchive))
+		mux.HandleFunc("GET /api/files/pins", s.filesAuth(b.handleGetPins))
+		mux.HandleFunc("PUT /api/files/pins", s.filesAuth(s.mutating(b.handlePutPins)))
+		mux.HandleFunc("PUT /api/files/upload", s.filesAuth(s.mutating(b.handleUpload)))
 	}
 	mux.HandleFunc("GET /", s.handleStatic)
 	return s.gate(mux)
@@ -140,6 +144,11 @@ func (s *Server) gate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if s.classify(r) == netDenied {
 			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		// The tailnet name has a real certificate, so never serve it in clear.
+		if r.TLS == nil && s.tls != nil && s.tls.trustedHost(r.Host) && (r.Method == "GET" || r.Method == "HEAD") {
+			http.Redirect(w, r, "https://"+r.Host+r.URL.RequestURI(), http.StatusTemporaryRedirect)
 			return
 		}
 		h := w.Header()
@@ -237,8 +246,19 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		"authed":       s.authed(r),
 		"mock":         s.mock,
 		"files":        s.files != nil && (c != netLAN || s.filesAllowed(r)),
+		"upload":       s.files != nil && s.files.upload,
+		"https":        s.tls != nil,
+		"httpsHost":    s.httpsHost(),
 		"version":      version,
 	})
+}
+
+// httpsHost is the name with a trusted certificate, if any.
+func (s *Server) httpsHost() string {
+	if s.tls == nil {
+		return ""
+	}
+	return s.tls.domain()
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -261,7 +281,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: s.newSession(req.User), Path: "/", HttpOnly: true,
-		SameSite: http.SameSiteStrictMode, MaxAge: int(sessionTTL.Seconds())})
+		SameSite: http.SameSiteStrictMode, MaxAge: int(sessionTTL.Seconds()), Secure: r.TLS != nil})
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 

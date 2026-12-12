@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -20,6 +21,7 @@ func usage() {
 Usage:
   pimon [flags]                     run the server
   pimon passwd [-state DIR] USER    set the admin login (password read from stdin)
+  pimon update [-check] [-force]    install the latest release from GitHub
 
 Flags:
 `, version)
@@ -31,10 +33,16 @@ func main() {
 		cmdPasswd(os.Args[2:])
 		return
 	}
+	if len(os.Args) > 1 && os.Args[1] == "update" {
+		cmdUpdate(os.Args[2:])
+		return
+	}
 	listen := flag.String("listen", ":8420", "listen address")
 	stateDir := flag.String("state", "/var/lib/pimon", "state directory (config.json, settings.json)")
 	mock := flag.Bool("mock", false, "serve generated mock data (UI development)")
-	filesRoot := flag.String("files", "/", `root of the read-only file browser ("off" disables it)`)
+	filesRoot := flag.String("files", "/", `root folder of the Files page ("off" disables it)`)
+	upload := flag.Bool("upload", true, "allow copying files into the Files root (never when it is /)")
+	tlsMode := flag.String("tls", "auto", `"auto" serves HTTPS on the same port as HTTP; "off" disables it`)
 	flag.Usage = usage
 	flag.Parse()
 	log.SetFlags(0)
@@ -60,7 +68,13 @@ func main() {
 	} else {
 		prov = newRealProvider()
 	}
-	srv, err := newServer(cfg, *stateDir, prov, *mock, *filesRoot)
+	var tlsm *tlsManager
+	if *tlsMode != "off" {
+		if tlsm, err = newTLSManager(*stateDir); err != nil {
+			log.Printf("tls: %v (serving HTTP only)", err)
+		}
+	}
+	srv, err := newServer(cfg, *stateDir, prov, *mock, *filesRoot, *upload, tlsm)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -75,8 +89,15 @@ func main() {
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
-	log.Printf("PiMon %s listening on %s (mock=%v)", version, *listen, *mock)
-	log.Fatal(hs.ListenAndServe())
+	ln, err := net.Listen("tcp", *listen)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if tlsm != nil {
+		ln = newSniffListener(ln, tlsm.config())
+	}
+	log.Printf("PiMon %s listening on %s (https=%v, mock=%v)", version, *listen, tlsm != nil, *mock)
+	log.Fatal(hs.Serve(ln))
 }
 
 func cmdPasswd(args []string) {
