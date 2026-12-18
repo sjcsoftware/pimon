@@ -116,6 +116,7 @@ type Unit struct {
 	Sub     string  `json:"sub"`
 	Enabled string  `json:"enabled,omitempty"`
 	Scope   string  `json:"scope"`          // "system" or "user" (systemd --user manager)
+	User    string  `json:"user,omitempty"` // account whose --user manager runs it (scope "user")
 	Owned   bool    `json:"owned"`          // created by the user (controllable)
 	Self    bool    `json:"self,omitempty"` // PiMon itself
 	Mem     *uint64 `json:"mem,omitempty"`
@@ -161,5 +162,5 @@ type Provider interface {
 	Systemd() (*SystemdSnap, error)
 	Tailscale() (*TailscaleSnap, error)
 	DockerAction(id, action string) error
-	SystemdAction(scope, unit, action string) error
+	SystemdAction(scope, user, unit, action string) error
 }
