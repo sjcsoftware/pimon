@@ -69,6 +69,41 @@ function keyed(parent, items, key, cells, tag = 'tr', rowCls) {
   for (const [k, el] of map) if (!seen.has(k)) { el.remove(); map.delete(k); }
 }
 
+// Self-fitting tables. A <th data-drop="n"> marks its column as optional; while a
+// table is wider than its card, optional columns are hidden one at a time, lowest
+// n first. It is measured, not guessed from breakpoints, so it adapts to any window
+// width and to the content itself (long names, big numbers). A column comes back
+// only once there is clear room for it, so live updates don't make it flicker. If
+// a table is still too wide with every optional column hidden, the grey second
+// lines under names (.sub) are cut shorter, and as a last resort its .tscroll box
+// scrolls sideways; it never spills out of the card.
+const fitBoxes = new WeakSet();
+const fitRO = new ResizeObserver(es => { if (es.some(e => e.target._fitW !== (e.target._fitW = Math.round(e.contentRect.width)))) fitSoon(); });
+let fitRaf = 0;
+function fitSoon() { if (!fitRaf) fitRaf = requestAnimationFrame(() => { fitRaf = 0; new Set([...document.querySelectorAll('thead th[data-drop]')].map(th => th.closest('table'))).forEach(fitTable); }); }
+function fitTable(t) {
+  const box = t.closest('.card') || t.parentElement;
+  if (!fitBoxes.has(box)) { fitBoxes.add(box); fitRO.observe(box); }
+  const cs = getComputedStyle(box), br = box.getBoundingClientRect();
+  if (!br.width) return; // not on screen
+  const right = br.right - parseFloat(cs.paddingRight) - parseFloat(cs.borderRightWidth);
+  const cols = [...t.tHead.rows[0].cells].map((th, i) => [i + 1, +th.dataset.drop || 0]).filter(c => c[1]).sort((a, b) => a[1] - b[1]).map(c => c[0]);
+  const show = k => cols.forEach((c, i) => t.classList.toggle('hc' + c, i < k));
+  const was = t._fitK || 0;
+  t.style.removeProperty('--subw');
+  let k = 0;
+  for (; k < cols.length; k++) {
+    show(k);
+    if (t.getBoundingClientRect().right <= right - (k < was ? 24 : 0) + 0.5) break;
+  }
+  show(k);
+  t._fitK = k;
+  const over = t.getBoundingClientRect().right - right;
+  const subs = over > 0.5 ? [...t.querySelectorAll('.nm .sub')] : [];
+  if (subs.length) t.style.setProperty('--subw', Math.max(72, Math.max(...subs.map(x => x.offsetWidth)) - Math.ceil(over)) + 'px');
+}
+new MutationObserver(fitSoon).observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+
 async function api(method, url, body) {
   const r = await fetch(url, { method, headers: { 'Content-Type': 'application/json', 'X-PiMon': '1' }, body: body && JSON.stringify(body) });
   const j = await r.json().catch(() => ({}));
@@ -386,7 +421,7 @@ PAGES['/'] = view => {
         const sysRun = (d.system || []).filter(u => u.active === 'active' && u.sub === 'running').length;
         const sysFail = (d.system || []).filter(u => u.active === 'failed').length;
         setText($('#o-ssum'), `${us.filter(isUp).length} / ${us.length} running`);
-        keyed($('#o-sysd'), us.slice(0, ROWS), u => u.scope + u.unit, u => {
+        keyed($('#o-sysd'), us.slice(0, ROWS), u => u.scope + ':' + (u.user || '') + ':' + u.unit, u => {
           const st = unitState(u);
           return [[`<span class="dot ${st[0]}"></span>`, ''], [esc(unitName(u.unit)) + (u.self ? ' <span class="tag">PiMon</span>' : ''), 'name'],
             [`<span>${esc(st[1])}</span>${u.mem != null ? `<span>${fmtBytes(u.mem)}</span>` : ''}`, 'meta']];
@@ -443,14 +478,14 @@ PAGES['/system'] = view => {
         <div class="stat"><div class="label">Upload</div><div class="v" id="s-tx">—</div></div>
       </div>
       <div class="chart"><canvas id="s-netc"></canvas></div>
-      <table class="t dense" style="margin-top:var(--in)"><thead><tr><th>Interface</th><th class="num">Down</th><th class="num">Up</th><th class="num hide-sm">Total ↓ / ↑</th></tr></thead><tbody id="s-ifs"></tbody></table>
+      <div class="tscroll" style="margin-top:var(--in)"><table class="t dense"><thead><tr><th>Interface</th><th class="num">Down</th><th class="num">Up</th><th class="num hide-sm" data-drop="1">Total ↓ / ↑</th></tr></thead><tbody id="s-ifs"></tbody></table></div>
     </div>
     <div class="card span2">
       <div class="card-h"><h2>Storage</h2>${L('Read', 'Write')}</div>
       <div class="cols">
         <div id="s-fs"></div>
         <div>
-          <table class="t"><thead><tr><th>Disk</th><th class="num">Temp</th><th class="num">Read</th><th class="num">Write</th></tr></thead><tbody id="s-disks"></tbody></table>
+          <div class="tscroll"><table class="t"><thead><tr><th>Disk</th><th class="num" data-drop="1">Temp</th><th class="num">Read</th><th class="num">Write</th></tr></thead><tbody id="s-disks"></tbody></table></div>
           <div class="chart"><canvas id="s-ioc"></canvas></div>
         </div>
       </div>
@@ -566,7 +601,7 @@ PAGES['/docker'] = view => {
       <label class="search">${ic('i-search')}<input id="d-q" placeholder="Filter containers" autocomplete="off"></label>
     </div></div>
   <div class="card tscroll"><table class="t">
-    <thead><tr><th>Container</th><th class="hide-sm">State</th><th class="hide-sm">Ports</th><th class="num hide-sm">CPU</th><th class="num">Memory</th><th class="num hide-sm">Net ↓ / ↑</th><th></th></tr></thead>
+    <thead><tr><th>Container</th><th class="hide-sm" data-drop="1">State</th><th class="hide-sm" data-drop="3">Ports</th><th class="num hide-sm" data-drop="4">CPU</th><th class="num">Memory</th><th class="num hide-sm" data-drop="2">Net ↓ / ↑</th><th></th></tr></thead>
     <tbody id="d-rows"></tbody></table><div class="empty hidden" id="d-empty"></div></div>`;
   const render = () => {
     const d = S.data.docker;
@@ -608,8 +643,8 @@ PAGES['/systemd'] = view => {
   <div class="head"><div><h1>${LOGO.systemd()}Systemd</h1><div class="sub" id="u-sub">&nbsp;</div></div></div>
   <div class="grid">
     <div class="card tscroll">
-      <div class="card-h"><h2>User services</h2><div class="right">created by you · controllable</div></div>
-      <table class="t"><thead><tr><th>Service</th><th class="hide-sm">State</th><th class="hide-sm">Boot</th><th class="num">Memory</th><th class="num hide-sm">CPU</th><th class="num hide-sm">Uptime</th><th></th></tr></thead>
+      <div class="card-h"><h2>User services</h2><div class="right">created by you (incl. systemctl --user) · controllable</div></div>
+      <table class="t"><thead><tr><th>Service</th><th class="hide-sm" data-drop="1">State</th><th class="hide-sm" data-drop="2">Boot</th><th class="num">Memory</th><th class="num hide-sm" data-drop="4">CPU</th><th class="num hide-sm" data-drop="3">Uptime</th><th></th></tr></thead>
       <tbody id="u-rows"></tbody></table><div class="empty hidden" id="u-empty">No user-created services found</div>
     </div>
     <div class="card tscroll">
@@ -618,7 +653,7 @@ PAGES['/systemd'] = view => {
           <div class="seg" id="u-seg"><button data-f="running" class="on">Running</button><button data-f="failed">Failed</button><button data-f="all">All</button></div>
           <label class="search">${ic('i-search')}<input id="u-q" placeholder="Filter" autocomplete="off"></label>
         </div></div>
-      <table class="t dense"><thead><tr><th>Service</th><th class="hide-sm">Description</th><th>State</th><th class="num">${ic('i-lock')}</th></tr></thead>
+      <table class="t dense"><thead><tr><th>Service</th><th class="hide-sm" data-drop="1">Description</th><th>State</th><th class="num">${ic('i-lock')}</th></tr></thead>
       <tbody id="u-sys"></tbody></table><div class="empty hidden" id="u-sempty">Nothing here</div>
     </div>
   </div>`;
@@ -628,17 +663,17 @@ PAGES['/systemd'] = view => {
     const us = d.user || [], ss = d.system || [];
     setText($('#u-sub'), `${us.length} user services · ${ss.length} system services · ${ss.filter(u => u.active === 'failed').length} failed`);
     $('#u-empty').classList.toggle('hidden', us.length > 0);
-    keyed($('#u-rows'), us, u => u.scope + ':' + u.unit, u => {
+    keyed($('#u-rows'), us, u => u.scope + ':' + (u.user || '') + ':' + u.unit, u => {
       const st = unitState(u), up = isUp(u);
       const acts = u.self ? '<span class="faint" style="font-size:12px">this app</span>' : up ? actBtn('restart') + actBtn('stop') : actBtn('start', 'Start');
       return [
-        [`<div class="nm"><span class="dot ${st[0]}"></span><div style="min-width:0"><b>${esc(unitName(u.unit))}</b>${u.self ? ' <span class="tag">PiMon</span>' : ''}${u.scope === 'user' ? ' <span class="tag">--user</span>' : ''}<span class="sub">${esc(u.desc)}</span></div></div>`, ''],
+        [`<div class="nm"><span class="dot ${st[0]}"></span><div style="min-width:0"><b>${esc(unitName(u.unit))}</b>${u.self ? ' <span class="tag">PiMon</span>' : ''}${u.scope === 'user' ? ` <span class="tag" title="Runs under ${esc(u.user)}'s own service manager (systemctl --user)">user · ${esc(u.user)}</span>` : ''}<span class="sub">${esc(u.desc)}</span></div></div>`, ''],
         [badge(st), 'hide-sm'],
         [`<span class="muted">${esc(u.enabled || '—')}</span>`, 'hide-sm'],
         [u.mem != null ? fmtBytes(u.mem) : '<span class="faint">—</span>', 'num'],
         [up ? fmtPct(u.cpu) : '<span class="faint">—</span>', 'num hide-sm'],
         [up && u.since ? fmtDur(Date.now() / 1000 - u.since) : '<span class="faint">—</span>', 'num hide-sm'],
-        [`<div class="act" data-unit="${esc(u.unit)}" data-scope="${esc(u.scope)}">${acts}</div>`, ''],
+        [`<div class="act" data-unit="${esc(u.unit)}" data-scope="${esc(u.scope)}" data-user="${esc(u.user || '')}">${acts}</div>`, ''],
       ];
     });
     const sys = ss.filter(u => (filter === 'all' || (filter === 'failed' ? u.active === 'failed' : u.active === 'active' && u.sub === 'running'))
@@ -655,7 +690,7 @@ PAGES['/systemd'] = view => {
   $('#u-rows').onclick = e => {
     const b = e.target.closest('button[data-act]'); if (!b) return;
     const a = b.closest('.act');
-    runAction(b, '/api/systemd/action', { scope: a.dataset.scope, unit: a.dataset.unit, action: b.dataset.act }, unitName(a.dataset.unit));
+    runAction(b, '/api/systemd/action', { scope: a.dataset.scope, user: a.dataset.user, unit: a.dataset.unit, action: b.dataset.act }, unitName(a.dataset.unit));
   };
   return { topics: ['systemd'], update: render };
 };
@@ -665,7 +700,7 @@ PAGES['/tailscale'] = view => {
   view.innerHTML = `
   <div class="head"><div><h1>${LOGO.tailscale()}Tailscale</h1><div class="sub" id="t-sub">&nbsp;</div></div></div>
   <div class="card tscroll"><table class="t">
-    <thead><tr><th>Machine</th><th>Address</th><th class="hide-sm">OS</th><th>Status</th><th class="hide-sm">Connection</th><th class="num hide-sm">Traffic ↓ / ↑</th></tr></thead>
+    <thead><tr><th>Machine</th><th>Address</th><th class="hide-sm" data-drop="1">OS</th><th>Status</th><th class="hide-sm" data-drop="3">Connection</th><th class="num hide-sm" data-drop="2">Traffic ↓ / ↑</th></tr></thead>
     <tbody id="t-rows"></tbody></table><div class="empty hidden" id="t-empty"></div></div>`;
   $('#t-rows').onclick = e => {
     const c = e.target.closest('.copy'); if (!c) return;
@@ -1180,17 +1215,21 @@ PAGES['/files'] = view => {
       <div class="fx-drop" id="f-drop"></div>
       <div class="crumbs" id="f-crumbs"></div>
       <div class="tscroll"><table class="t ft"><thead><tr>
-        <th class="sort" data-s="name">Name</th><th class="sort num" data-s="size">Size</th><th class="sort num hide-sm" data-s="mtime">Modified</th><th class="hide-sm">Mode</th><th></th>
+        <th class="sort" data-s="name">Name</th><th class="sort num" data-s="size">Size</th><th class="sort num hide-sm" data-s="mtime" data-drop="2">Modified</th><th class="hide-sm" data-drop="1">Mode</th><th></th>
       </tr></thead><tbody id="f-rows"></tbody></table></div>
       <div class="empty hidden" id="f-empty"></div>
     </div>
     </div>
-    <div class="card fx-prev idle" id="f-prev"></div>
+    <div class="fx-scrim" id="f-scrim"></div>
+    <div class="card fx-prev idle" id="f-prev" role="dialog" aria-label="Preview"></div>
   </div>`;
   const prev = $('#f-prev');
+  // On narrow screens the preview is a popup (see .fx-prev in app.css): pv-open shows
+  // its backdrop and pv-lock keeps the page behind it from scrolling.
+  const popup = on => { view.querySelector('.fx').classList.toggle('pv-open', on); document.documentElement.classList.toggle('pv-lock', on); };
   const placeholder = () => {
     st.ctl?.abort(); st.sel = null;
-    prev.classList.add('idle');
+    prev.classList.add('idle'); popup(false);
     prev.innerHTML = `<div class="ph">${ic('i-eye')}<div>Select a file to preview it here</div></div>`;
     markSel();
   };
@@ -1267,7 +1306,7 @@ PAGES['/files'] = view => {
     st.ctl?.abort();
     const ctl = st.ctl = new AbortController();
     st.sel = p; markSel();
-    prev.classList.remove('idle');
+    prev.classList.remove('idle'); popup(true);
     prev.innerHTML = `<div class="pv-h"><div class="ico">${ficon(e)}</div><div class="t"><b title="${esc(e.name)}">${esc(e.name)}</b><span>${e.kind === 'f' ? fmtBytes(e.size) : e.kind === 'd' ? 'Folder' : 'Special file'}${e.link != null ? ' · symlink' : ''}</span></div>
         <button class="btn icon ghost fx-close" title="Close">${ic('i-x')}</button></div>
       <div class="pv-acts">${e.kind !== 'o' ? `<button class="btn" data-a="dl">${ic('i-download')}<span>Download${e.kind === 'd' ? ' .zip' : ''}</span></button>` : ''}<button class="btn" data-a="cp">${ic('i-copy')}<span>Copy</span></button><button class="btn" data-a="sh">${ic('i-share')}<span>Share</span></button><button class="btn" data-a="pin" id="f-pinb">${pinBtn(p)}</button></div>
@@ -1291,7 +1330,7 @@ PAGES['/files'] = view => {
     try { await renderPreview(body, p, e, info, ctl.signal); }
     catch (err) { if (!ctl.signal.aborted && body.isConnected) body.innerHTML = `<div class="empty">${esc(err.name === 'NetworkError' ? 'Preview failed' : err.message || 'Preview failed')}</div>`; }
     const op = body.querySelector('[data-open]');
-    if (op) op.onclick = () => load(p, true);
+    if (op) op.onclick = () => { if (matchMedia('(max-width: 1199px)').matches) placeholder(); load(p, true); };
   };
   const act = (a, e, p = full(e)) => {
     if (a === 'view') return preview(e, p);
@@ -1313,6 +1352,7 @@ PAGES['/files'] = view => {
     }
     if (e.kind === 'd') load(full(e), true); else preview(e);
   };
+  $('#f-scrim').onclick = placeholder;
   $('#f-crumbs').onclick = ev => { const b = ev.target.closest('[data-p]'); if (b && !b.disabled) load(b.dataset.p, true); };
   view.querySelector('thead').onclick = ev => {
     const th = ev.target.closest('th.sort'); if (!th) return;
@@ -1391,7 +1431,7 @@ PAGES['/files'] = view => {
   loadPins().then(renderPins);
   load(qs.get('p') || '/', false, qs.get('f'));
   return { topics: [], leave() {
-    st.ctl?.abort(); clearTimeout(dropT);
+    st.ctl?.abort(); clearTimeout(dropT); popup(false);
     document.removeEventListener('keydown', onKey);
     window.removeEventListener('pimon:pins', onPins);
     window.removeEventListener('pimon:copied', refresh);

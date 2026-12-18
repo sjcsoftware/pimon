@@ -18,6 +18,6 @@ func (p *realProvider) Docker() (*DockerSnap, error)         { return p.dk.colle
 func (p *realProvider) Systemd() (*SystemdSnap, error)       { return p.sd.collect() }
 func (p *realProvider) Tailscale() (*TailscaleSnap, error)   { return p.ts.collect() }
 func (p *realProvider) DockerAction(id, action string) error { return p.dk.action(id, action) }
-func (p *realProvider) SystemdAction(scope, unit, action string) error {
-	return p.sd.action(scope, unit, action)
+func (p *realProvider) SystemdAction(scope, user, unit, action string) error {
+	return p.sd.action(scope, user, unit, action)
 }

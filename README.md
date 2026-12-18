@@ -44,7 +44,7 @@ curl -fsSL https://raw.githubusercontent.com/sjcsoftware/pimon/main/install.sh \
 
 - **Docker**: every container with state, health, ports, CPU, memory and network I/O. You can start, stop and restart containers.
 - **Systemd**: PiMon separates *your* services from the ones the OS ships.
-  - Your services are unit files you created in `/etc/systemd/system` (not owned by a package and not snaps). They get memory, CPU and uptime, plus start, stop and restart buttons.
+  - Your services are unit files you created in `/etc/systemd/system` (not owned by a package and not snaps), plus the ones in your own `~/.config/systemd/user` that run under `systemctl --user` (listed while that user's service manager is running, e.g. with lingering on). They get memory, CPU and uptime, plus start, stop and restart buttons. Services started by a timer show `timer` in the Boot column.
   - Everything else is listed read-only.
   - PiMon never offers to stop itself.
 - **System**:
@@ -54,7 +54,7 @@ curl -fsSL https://raw.githubusercontent.com/sjcsoftware/pimon/main/install.sh \
   - Disks: usage, temperature and read/write.
   - A discrete GPU (NVIDIA or AMD) appears only when one is present.
 - **Tailscale**: every machine in your tailnet, including online status, IPs, OS, direct vs. relayed connection and traffic.
-- **Files**: a browser for the Pi's filesystem. Each entry has a menu to **view**, **download** (folders download as a `.zip`), **copy**, **share** or **pin** it. Previews open beside the list, or as a bottom sheet on phones:
+- **Files**: a browser for the Pi's filesystem. Each entry has a menu to **view**, **download** (folders download as a `.zip`), **copy**, **share** or **pin** it. Previews open beside the list on wide screens. On narrower windows (under 1200px, such as half a desktop screen) the list takes the full width and a file opens in a scrollable popup that you close with its × button, the backdrop or Esc; on phones the popup is a bottom sheet:
   - images, video, audio, PDF and fonts, using the browser's own decoders
   - Markdown (rendered), CSV/TSV tables, pretty-printed JSON and any text file with line numbers
   - the contents of zip and tar(.gz/.bz2) archives
@@ -65,6 +65,7 @@ curl -fsSL https://raw.githubusercontent.com/sjcsoftware/pimon/main/install.sh \
 
   There is no rename or delete. Copying puts text or images on the clipboard; for other files it copies the path. Copying images and the system share sheet need HTTPS (see [HTTPS](#https)).
 - **Themes**: pick your own accent and background colors under Settings. The UI is flat with no gradients and works on phones.
+- **Tables fit any window**: when a table is wider than its card, its least important columns are hidden one at a time (and long second lines are shortened) until it fits, so nothing spills past the right edge at any window width.
 
 | System | Docker | Mobile |
 |---|---|---|

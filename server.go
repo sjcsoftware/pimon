@@ -409,12 +409,12 @@ func (s *Server) handleDockerAction(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSystemdAction(w http.ResponseWriter, r *http.Request) {
-	var req struct{ Scope, Unit, Action string }
+	var req struct{ Scope, User, Unit, Action string }
 	if err := readJSON(r, &req); err != nil || !validAction[req.Action] || req.Unit == "" {
 		writeJSON(w, 400, map[string]string{"error": "bad request"})
 		return
 	}
-	if err := s.prov.SystemdAction(req.Scope, req.Unit, req.Action); err != nil {
+	if err := s.prov.SystemdAction(req.Scope, req.User, req.Unit, req.Action); err != nil {
 		writeJSON(w, 500, map[string]string{"error": err.Error()})
 		return
 	}

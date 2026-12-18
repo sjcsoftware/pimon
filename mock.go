@@ -55,6 +55,9 @@ func newMockProvider() *mockProvider {
 		mk("nightly-backup.service", "Nightly offsite backup", "inactive", "dead", "static", "/etc/systemd/system/nightly-backup.service", true),
 		mk("backup-retention.service", "Backup retention", "failed", "failed", "static", "/etc/systemd/system/backup-retention.service", true),
 	}
+	cloud := mk("cloud-backup.service", "Pull-only backup of a GitHub repo into rotating zips", "inactive", "dead", "timer", "/home/pi/.config/systemd/user/cloud-backup.service", true)
+	cloud.Scope, cloud.User = "user", "pi"
+	m.units = append(m.units, cloud)
 	sys := [][4]string{
 		{"accounts-daemon.service", "Accounts Service", "active", "running"},
 		{"avahi-daemon.service", "Avahi mDNS/DNS-SD Stack", "active", "running"},
@@ -205,13 +208,13 @@ func (m *mockProvider) Systemd() (*SystemdSnap, error) {
 	return &SystemdSnap{User: append([]Unit(nil), m.units...), System: append([]Unit(nil), m.sysUnit...)}, nil
 }
 
-func (m *mockProvider) SystemdAction(scope, unit, action string) error {
+func (m *mockProvider) SystemdAction(scope, user, unit, action string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	time.Sleep(500 * time.Millisecond)
 	for i := range m.units {
 		u := &m.units[i]
-		if u.Unit != unit {
+		if u.Unit != unit || u.Scope != scope || u.User != user {
 			continue
 		}
 		if u.Self {
